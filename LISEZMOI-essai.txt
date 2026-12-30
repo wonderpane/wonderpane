@@ -1,0 +1,63 @@
+﻿WONDERPANE : version à essayer
+==============================
+Un fond d'écran animé pour Windows 10 ou 11 (64 bits). Merci de l'essayer !
+
+1. INSTALLER
+  - Clic droit sur Wonderpane-essai.zip, puis « Extraire tout ».
+  - Range le dossier à un endroit où il restera (Documents, par exemple),
+    pas ses fichiers en vrac dans Téléchargements ou sur le Bureau.
+    Ne le déplace plus ensuite, et garde les dossiers à côté du programme.
+  - Double-clic sur Wonderpane.exe.
+  - Une fenêtre « Bienvenue dans Wonderpane » demande ta ville (bouton
+    « Chercher »), un thème et une page par écran, puis « C'est parti ».
+  - Le programme démarre ensuite TOUT SEUL avec Windows. Pour l'empêcher :
+    Réglages, onglet « Système », décoche « Démarrer avec Windows ».
+
+2. L'AVERTISSEMENT DE WINDOWS
+  Au premier lancement, Windows peut afficher « Windows a protégé votre
+  ordinateur ». C'est parce que le programme n'est pas signé (la signature
+  est payante). Clique sur « Informations complémentaires », puis sur
+  « Exécuter quand même ».
+
+3. CHOISIR SES PAGES
+  - Clic sur l'icône Wonderpane près de l'horloge de Windows (elle est parfois
+    rangée derrière la flèche ^). Onglet « Mes écrans ».
+  - Choisis l'écran, puis clique sur une page : Horloge, Ciel, Performances,
+    Musique, ou Aucune. « Alterner avec » fait tourner plusieurs pages.
+  - Clic droit sur l'icône : Réglages, Pause, Chat (le compagnon), Quitter.
+
+4. TOUT RETIRER
+  - Réglages, onglet « Système », bouton « Tout retirer… », puis « Oui ».
+  - Il demande ensuite s'il faut mettre tes réglages à la corbeille.
+  - Le programme se ferme et ton ancien fond d'écran revient.
+  - Pour finir, supprime le dossier du programme.
+
+5. SI QUELQUE CHOSE NE VA PAS : COPIER LE DIAGNOSTIC
+  - Réglages, onglet « Système », bouton « Copier le diagnostic ».
+  - Colle-le dans ton message (Ctrl+V). Il contient la version de Windows,
+    les écrans, la carte graphique et les pages : ni nom, ni ville.
+
+6. LES MISES À JOUR
+  - Une fois par jour au plus, le programme demande à GitHub s'il existe une
+    version plus récente (GitHub voit ton adresse IP, rien d'autre sur toi).
+  - S'il y en a une, les réglages s'ouvrent sur « Système » : « Mettre à
+    jour », « Plus tard » ou « Ignorer cette version ». Rien ne s'installe
+    sans ton clic.
+  - Pour l'éteindre : Réglages, « Système », décoche « Vérifier les nouvelles
+    versions une fois par jour ».
+  - Cette version d'essai ne peut pas encore se mettre à jour toute seule, et
+    la page de téléchargement n'existe pas encore : un message le dira, c'est
+    normal.
+
+7. DONNER TON AVIS
+  - Réglages, « Système », bouton « Donner mon avis » : ouvre une page GitHub
+    dans ton navigateur (il faut un compte). Elle ne sera disponible qu'une
+    fois le projet publié : d'ici là, réponds-moi directement.
+  - Rien n'est joint : colle le diagnostic toi-même si tu veux.
+
+CINQ QUESTIONS (quelques mots suffisent)
+  1. L'installation a-t-elle été facile ? Où as-tu hésité ?
+  2. Quelle page gardes-tu, et laquelle ne sert à rien ?
+  3. Les textes se lisent-ils bien depuis ta chaise ?
+  4. Ton PC a-t-il ralenti, chauffé ou fait plus de bruit (surtout en jeu) ?
+  5. Le garderais-tu ? Qu'est-ce qui manque ou qui agace ?

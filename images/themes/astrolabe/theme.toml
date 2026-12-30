@@ -1,0 +1,41 @@
+# Thème livré. Format : docs\Créer un thème.md
+format = 1
+id = "wonderpane.astrolabe"
+version = "1.0.0"
+version_min = "0.6.0"
+nom = "Celestial astrolabe"
+nom_fr = "Astrolabe céleste"
+phrase = "Brass circles under a star-filled night"
+phrase_fr = "Cercles de laiton sous une nuit étoilée"
+auteur = "Wonderpane"
+licence = "CC0-1.0, images créées avec une IA"
+style = 0
+chat = "astrolabe"
+
+[couleurs]
+titre = "#ecd7a4"
+texte = "#f1e6cc"
+texte_doux = "#c9b68f"
+bordure = "#b8965c"
+carte = "#070c18"
+
+[images]
+atelier = "atelier.jpeg"
+cerveau = "cerveau.jpeg"
+ciel = "ciel.jpeg"
+musique = "musique.jpeg"
+perfs = "perfs.jpeg"
+
+[zones.ciel]
+centre = [0.497, 0.5]
+rayon = 0.213
+panneau = [0.75, 0.274, 0.907, 0.847]
+
+[zones.musique]
+centre = [0.345, 0.5]
+rayon = 0.141
+panneau = [0.613, 0.339, 0.896, 0.667]
+
+[zones.atelier]
+etabli = [0.145, 0.2, 0.73, 0.68]
+panneau = [0.78, 0.085, 0.975, 0.915]

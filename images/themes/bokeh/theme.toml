@@ -1,0 +1,41 @@
+# Thème livré. Format : docs\Créer un thème.md
+format = 1
+id = "wonderpane.bokeh"
+version = "1.0.0"
+version_min = "0.6.0"
+nom = "Bokeh & dew"
+nom_fr = "Bokeh & rosée"
+phrase = "Dewdrops and soft lights, very calm"
+phrase_fr = "Gouttes de rosée et lumières douces, très calme"
+auteur = "Wonderpane"
+licence = "CC0-1.0, images créées avec une IA"
+style = 2
+chat = "bokeh"
+
+[couleurs]
+titre = "#ecd7a4"
+texte = "#f1e6cc"
+texte_doux = "#c9b68f"
+bordure = "#b8965c"
+carte = "#070c18"
+
+[images]
+atelier = "atelier.jpeg"
+cerveau = "cerveau.jpeg"
+ciel = "ciel.jpeg"
+musique = "musique.jpeg"
+perfs = "perfs.jpeg"
+
+[zones.ciel]
+centre = [0.385, 0.5]
+rayon = 0.21
+panneau = [0.698, 0.283, 0.890, 0.833]
+
+[zones.musique]
+centre = [0.37, 0.55]
+rayon = 0.127
+panneau = [0.625, 0.287, 0.895, 0.62]
+
+[zones.atelier]
+etabli = [0.245, 0.17, 0.525, 0.6]
+panneau = [0.698, 0.142, 0.893, 0.85]

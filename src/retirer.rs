@@ -1,0 +1,135 @@
+// « Tout retirer » : démarrage automatique, clés enregistrées, puis, si on le veut, les réglages (à la corbeille).
+// Le fond d'écran d'origine n'a jamais été modifié : il réapparaît dès que le programme s'arrête.
+use std::path::{Path, PathBuf};
+
+use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Security::Credentials::{CredDeleteW, CredEnumerateW, CredFree, CREDENTIALW, CRED_TYPE_GENERIC};
+use windows::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::config;
+use crate::langue::{anglais, tr};
+use crate::nom::NOM;
+
+/// Ce que le programme écrit dans son dossier. Le reste (fichiers ajoutés à la main) n'est pas touché.
+const FICHIERS: &[&str] = &[
+    "reglages.ini", "reglages.ini.v1", "moniteurs.ini", "ia.ini", "agent.ini", "lieu.toml", "obsidian.toml", "nouveaute.txt", "maj.json", "maj.tmp", "iss.tle", "debug.txt",
+    "images.csv", "redemarrage.txt", "agent-example.txt", "exemple-agent.txt", "messages", "assistant", "chat", "themes",
+    "reglages.ini.avant-maj", "moniteurs.ini.avant-maj", "reglages.tmp", "ia.tmp", "agent.tmp", "lieu.tmp", "obsidian.tmp", "moniteurs.tmp",
+];
+
+/// Une clé de ce programme, et de ce profil seulement (voir `ia::cible`).
+fn a_nous(nom: &str, profil: Option<&Path>) -> bool {
+    let Some(reste) = nom.strip_prefix(&format!("{NOM}.AI:")) else { return false };
+    match profil {
+        Some(p) => reste.ends_with(&format!(":{}", p.to_string_lossy())),
+        // Sans profil, une entrée qui porte un chemin appartient à un profil.
+        None => !reste.contains(['\\', '/']),
+    }
+}
+
+unsafe fn retirer_cles() {
+    let (mut n, mut v) = (0u32, std::ptr::null_mut::<*mut CREDENTIALW>());
+    if CredEnumerateW(&HSTRING::from(format!("{NOM}.AI:*")), None, &mut n, &mut v).is_err() {
+        return; // aucune
+    }
+    for &c in std::slice::from_raw_parts(v, n as usize) {
+        let nom = PCWSTR((*c).TargetName.0);
+        if (*c).Type == CRED_TYPE_GENERIC && a_nous(&nom.to_string().unwrap_or_default(), config::profil().map(PathBuf::as_path)) {
+            let _ = CredDeleteW(nom, CRED_TYPE_GENERIC, None);
+        }
+    }
+    CredFree(v as *const _);
+}
+
+fn a_jeter(dossier: &Path) -> Vec<PathBuf> {
+    FICHIERS.iter().map(|f| dossier.join(f)).filter(|p| p.exists()).collect()
+}
+
+pub unsafe fn corbeille(fichiers: &[PathBuf]) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    if fichiers.is_empty() {
+        return true;
+    }
+    let liste: Vec<u16> = fichiers.iter().flat_map(|p| p.as_os_str().encode_wide().chain([0])).chain([0]).collect();
+    let mut o = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(liste.as_ptr()),
+        // Sans corbeille sur ce disque, Windows prévient au lieu d'effacer pour de bon en silence.
+        fFlags: (FOF_WANTNUKEWARNING | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        ..Default::default()
+    };
+    SHFileOperationW(&mut o) == 0 && !o.fAnyOperationsAborted.as_bool()
+}
+
+unsafe fn demander(f: HWND, texte: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    MessageBoxW(Some(f), &HSTRING::from(texte), &HSTRING::from(tr("Remove everything", "Tout retirer")), style)
+}
+
+/// Demande, retire, puis arrête le programme. Ne revient que si on renonce.
+pub unsafe fn tout_retirer(f: HWND) {
+    if crate::maj::etat().occupe {
+        demander(f, tr("An update check or download is in progress. Wait until it ends, then try again.", "Une recherche ou un téléchargement de mise à jour est en cours. Attendez la fin, puis réessayez."), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    let question = if anglais() {
+        format!("Remove {NOM} from this PC?\n\nIt will no longer start with Windows, its saved AI keys will be deleted, and it will close. Your original wallpaper comes back: it was never changed.\n\nThe next question is about your settings.")
+    } else {
+        format!("Retirer {NOM} de ce PC ?\n\nIl ne démarrera plus avec Windows, ses clés d'IA enregistrées seront effacées et il se fermera. Votre fond d'écran d'origine revient : il n'a jamais été modifié.\n\nLa question suivante porte sur vos réglages.")
+    };
+    if demander(f, &question, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
+        return;
+    }
+    let dossier = config::dossier();
+    let reglages = tr(
+        "Also move your settings, imported themes and companions to the Recycle Bin?\n\nNo: they stay, in case you come back.",
+        "Mettre aussi à la corbeille vos réglages, thèmes importés et compagnons ?\n\nNon : ils restent, au cas où vous reviendriez.",
+    );
+    let effacer = match demander(f, reglages, MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) {
+        IDYES => true,
+        IDNO => false,
+        _ => return,
+    };
+    config::fermer();
+    crate::autostart_set(false);
+    retirer_cles();
+    let mut fin = String::from(tr("Done. To finish, delete the program's folder.", "C'est fait. Pour finir, supprimez le dossier du programme."));
+    if let Some(d) = dossier.filter(|_| effacer) {
+        if !corbeille(&a_jeter(&d)) {
+            fin = format!("{}\n{}", tr("Some settings could not be moved. They are here:", "Des réglages n'ont pas pu être déplacés. Ils sont ici :"), d.display());
+        }
+        // Seulement s'il est vide.
+        let _ = std::fs::remove_dir(&d);
+    }
+    demander(f, &fin, MB_OK | MB_ICONINFORMATION);
+    crate::arreter();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seulement_nos_cles() {
+        let profil = Path::new(r"C:\essai");
+        let (vraie, essai) = (format!("{NOM}.AI:api.example.com:443"), format!(r"{NOM}.AI:api.example.com:443:C:\essai"));
+        assert!(a_nous(&vraie, None) && !a_nous(&essai, None));
+        assert!(a_nous(&essai, Some(profil)) && !a_nous(&vraie, Some(profil)));
+        for autre in ["git:https://github.com", "Autre.AI:x:443", NOM, ""] {
+            assert!(!a_nous(autre, None) && !a_nous(autre, Some(profil)), "{autre}");
+        }
+    }
+
+    #[test]
+    fn seulement_nos_fichiers() {
+        let d = std::env::temp_dir().join(format!("retirer-é ü {}", std::process::id()));
+        std::fs::create_dir_all(d.join("themes")).unwrap();
+        for n in ["reglages.ini", "perso.toml", "photo.jpg"] {
+            std::fs::write(d.join(n), "x").unwrap();
+        }
+        let v = a_jeter(&d);
+        assert_eq!(v, [d.join("reglages.ini"), d.join("themes")]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}

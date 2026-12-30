@@ -1,0 +1,41 @@
+# Thème livré. Format : docs\Créer un thème.md
+format = 1
+id = "wonderpane.steampunk"
+version = "1.0.0"
+version_min = "0.6.0"
+nom = "Steampunk"
+nom_fr = "Steampunk"
+phrase = "Gears, copper and warm lamplight"
+phrase_fr = "Engrenages, cuivre et lumière chaude"
+auteur = "Wonderpane"
+licence = "CC0-1.0, images créées avec une IA"
+style = 5
+chat = "steampunk"
+
+[couleurs]
+titre = "#ecd7a4"
+texte = "#f1e6cc"
+texte_doux = "#c9b68f"
+bordure = "#b8965c"
+carte = "#070c18"
+
+[images]
+atelier = "atelier.jpeg"
+cerveau = "cerveau.jpeg"
+ciel = "ciel.jpeg"
+musique = "musique.jpeg"
+perfs = "perfs.jpeg"
+
+[zones.ciel]
+centre = [0.445, 0.5]
+rayon = 0.2
+panneau = [0.693, 0.272, 0.898, 0.84]
+
+[zones.musique]
+centre = [0.472, 0.5]
+rayon = 0.16
+panneau = [0.693, 0.272, 0.898, 0.629]
+
+[zones.atelier]
+etabli = [0.29, 0.19, 0.585, 0.8]
+panneau = [0.693, 0.272, 0.898, 0.84]

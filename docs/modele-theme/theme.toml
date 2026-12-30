@@ -1,0 +1,50 @@
+# Modèle de thème : copier ce dossier, le renommer, y mettre ses images. Voir docs\Créer un thème.md.
+# Version de ce format : toujours 1 pour l'instant.
+format = 1
+# auteur.nom : minuscules sans accent, chiffres, tirets. Ne plus le changer une fois le thème partagé.
+id = "votre-nom.mon-theme"
+# Version de ce thème, à augmenter à chaque partage.
+version = "1.0.0"
+# Version du programme nécessaire au minimum.
+version_min = "0.6.0"
+nom = "My theme"
+nom_fr = "Mon thème"
+# Une phrase courte, montrée sous le nom (60 caractères au plus).
+phrase = "A few words about it"
+phrase_fr = "Quelques mots pour le présenter"
+auteur = "Votre nom ou pseudonyme"
+licence = "CC0-1.0"
+# Style du graphe (option Obsidian) : 0 astrolabe, 2 bokeh, 5 steampunk (1, 3 et 4 existent aussi).
+style = 5
+# Costume du compagnon repris d'un thème livré : "astrolabe", "bokeh" ou "steampunk".
+chat = "steampunk"
+
+[couleurs]
+titre = "#ecd7a4"
+texte = "#f1e6cc"
+texte_doux = "#c9b68f"
+bordure = "#b8965c"
+carte = "#070c18"
+
+# Une image par page, en 16:9 (2560 × 1440 ou plus). Une ligne absente : la page est sans décor.
+[images]
+ciel = "ciel.jpeg"
+musique = "musique.jpeg"
+perfs = "perfs.jpeg"
+cerveau = "cerveau.jpeg"
+atelier = "atelier.jpeg"
+
+# Zones libres du décor, en fractions de l'image (0 = gauche ou haut, 1 = droite ou bas).
+[zones.ciel]
+centre = [0.445, 0.50]
+rayon = 0.20
+panneau = [0.69, 0.26, 0.90, 0.84]
+
+[zones.musique]
+centre = [0.472, 0.50]
+rayon = 0.17
+panneau = [0.69, 0.26, 0.90, 0.63]
+
+[zones.atelier]
+etabli = [0.23, 0.12, 0.67, 0.81]
+panneau = [0.69, 0.26, 0.90, 0.85]
