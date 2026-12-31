@@ -33,7 +33,7 @@ Pour partager, choisir des images que l'on a le droit de diffuser et l'écrire d
 | `phrase`, `phrase_fr` | une phrase sous le nom, 60 caractères au plus |
 | `auteur`, `licence` | affichés à l'import |
 | `style` | style du graphe (option Obsidian), 0 à 5 |
-| `chat` | costume du compagnon repris d'un thème livré : `astrolabe`, `bokeh`, `steampunk` |
+| `chat` | costume du compagnon repris d'un thème livré : `astrolabe`, `bokeh`, `cortex`, `encre`, `steampunk`, `topographie` |
 | `[couleurs]` | `titre`, `texte`, `texte_doux`, `bordure`, `carte` en `#rrggbb` |
 | `[images]` | nom du fichier de chaque page ; sinon `<page>.jpeg`, `.jpg`, `.png` ou `.webp` |
 | `[zones.ciel]`, `[zones.musique]` | la voûte ou le disque (`centre`, `rayon`) et le `panneau` de droite |

@@ -40,19 +40,17 @@ Un fond d'écran animé pour Windows 10 ou 11 (64 bits). Merci de l'essayer !
 6. LES MISES À JOUR
   - Une fois par jour au plus, le programme demande à GitHub s'il existe une
     version plus récente (GitHub voit ton adresse IP, rien d'autre sur toi).
-  - S'il y en a une, les réglages s'ouvrent sur « Système » : « Mettre à
-    jour », « Plus tard » ou « Ignorer cette version ». Rien ne s'installe
-    sans ton clic.
+  - S'il y en a une, une petite notification apparaît près de l'horloge.
+    Clique dessus : « Mettre à jour », « Plus tard » ou « Ignorer cette
+    version ». Rien ne s'installe sans ton clic.
   - Pour l'éteindre : Réglages, « Système », décoche « Vérifier les nouvelles
     versions une fois par jour ».
-  - Cette version d'essai ne peut pas encore se mettre à jour toute seule, et
-    la page de téléchargement n'existe pas encore : un message le dira, c'est
-    normal.
+  - Page de téléchargement :
+    https://github.com/wonderpane/wonderpane/releases/latest
 
 7. DONNER TON AVIS
   - Réglages, « Système », bouton « Donner mon avis » : ouvre une page GitHub
-    dans ton navigateur (il faut un compte). Elle ne sera disponible qu'une
-    fois le projet publié : d'ici là, réponds-moi directement.
+    dans ton navigateur (il faut un compte). Sinon, réponds-moi directement.
   - Rien n'est joint : colle le diagnostic toi-même si tu veux.
 
 CINQ QUESTIONS (quelques mots suffisent)

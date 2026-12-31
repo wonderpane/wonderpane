@@ -10,6 +10,8 @@
 //   verifier_maintenant(essais) bouton « Vérifier maintenant » ; `essais` = config.versions_essai.
 //   mettre_a_jour()             bouton « Mettre à jour » : télécharge, contrôle, puis le programme redémarre de lui-même.
 //   plus_tard(), ignorer()      les deux autres boutons. Une recherche à la main remontre une version ignorée.
+//   a_signaler()                la version à annoncer par une notification de l'icône, notée du même coup : une fois par
+//                                 lancement et par jour au plus. Après « Plus tard », pas avant demain ; ignorée, jamais.
 //   page()                      l'adresse des versions, pour un téléchargement à la main.
 // Réglages : config.avis_version (recherche quotidienne), config.versions_essai. Le reste est dans maj.json.
 //
@@ -35,6 +37,10 @@ use crate::http::Http;
 use crate::langue::{anglais, tr};
 use crate::nouveaute::{nombres, DEPOT, VERSION};
 use crate::themes::nom_sur;
+
+/// Le setup et la désinstallation : ils se servent du déballage et de l'échange d'ici.
+#[path = "installation.rs"]
+pub mod installation;
 
 /// Clé publique qui vérifie les mises à jour. À remplacer par la vraie (`examples\signer.rs`) avant la première release.
 pub const CLE_PUBLIQUE: &str = "de40f80da15fa07ae66760861c85f81397fa5054fa309c9d483ee49bc2d3f903";
@@ -137,6 +143,9 @@ struct Memoire {
     plus_tard: u64,
     ignoree: String,
     offre: Option<Offre>,
+    /// Jour et version de la dernière notification.
+    bulle: u64,
+    bulle_version: String,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -154,9 +163,11 @@ struct Etat {
     message: String,
     /// Recherche faite à la main : une version ignorée se remontre.
     a_la_main: bool,
+    /// La version déjà annoncée pendant ce lancement.
+    signalee: String,
 }
 
-static ETAT: Mutex<Etat> = Mutex::new(Etat { lu: false, m: Memoire { jour: 0, plus_tard: 0, ignoree: String::new(), offre: None }, travail: None, message: String::new(), a_la_main: false });
+static ETAT: Mutex<Etat> = Mutex::new(Etat { lu: false, m: Memoire { jour: 0, plus_tard: 0, ignoree: String::new(), offre: None, bulle: 0, bulle_version: String::new() }, travail: None, message: String::new(), a_la_main: false, signalee: String::new() });
 static RECUS: AtomicU64 = AtomicU64::new(0);
 
 fn fichier() -> Option<PathBuf> {
@@ -207,6 +218,21 @@ impl Etat {
     fn due(&self, voulue: bool, jour: u64) -> bool {
         voulue && self.travail.is_none() && self.m.jour != jour
     }
+
+    /// La version à annoncer, notée du même coup : une fois par lancement, et une fois par jour même après un
+    /// redémarrage. Ni après « Plus tard » aujourd'hui, ni ignorée (même remontrée par une recherche à la main).
+    fn a_signaler(&mut self, jour: u64) -> Option<String> {
+        let v = self.vue(jour);
+        let version = v.offre.filter(|_| v.proposer)?.version;
+        let deja = version == self.signalee || (version == self.m.bulle_version && jour == self.m.bulle);
+        if deja || version == self.m.ignoree {
+            return None;
+        }
+        self.signalee.clone_from(&version);
+        self.m.bulle = jour;
+        self.m.bulle_version.clone_from(&version);
+        Some(version)
+    }
 }
 
 fn aujourdhui() -> u64 {
@@ -235,6 +261,16 @@ pub fn etat() -> Vue {
         return Vue { occupe: false, message: String::new(), offre: None, proposer: false };
     }
     acces().vue(aujourdhui())
+}
+
+pub fn a_signaler() -> Option<String> {
+    if !ACTIVE || crate::config::fermee() {
+        return None;
+    }
+    let mut e = acces();
+    let v = e.a_signaler(aujourdhui())?;
+    e.enregistrer();
+    Some(v)
 }
 
 pub fn verifier_maintenant(essais: bool) {
@@ -325,6 +361,7 @@ pub fn tic(voulue: bool, essais: bool) {
         match lire_etat(&racine) {
             // Six secondes de marche, plusieurs images dessinées : cette version a démarré. Le relais l'attend.
             Some((quoi, v)) if n == 1 && v == VERSION && (quoi == "attente" || quoi == "echange") => {
+                installation::suivre_liste(&racine);
                 let _ = noter(&racine, "ok", VERSION);
                 acces().message = if anglais() { format!("Version {VERSION} is installed. Your settings are unchanged.") } else { format!("La version {VERSION} est installée. Vos réglages sont inchangés.") };
             }
@@ -624,9 +661,10 @@ fn vider(d: &Path) -> io::Result<()> {
 }
 
 /// Range la version d'avant à la corbeille : elle peut contenir des fichiers de la personne, remplacés par les nôtres.
-fn ranger(ancien: &Path) -> io::Result<()> {
+/// La corbeille peut poser une question (disque sans corbeille) : `muet` s'en passe.
+fn ranger(ancien: &Path, muet: bool) -> io::Result<()> {
     // Les essais n'envoient rien à la vraie corbeille.
-    if ancien.exists() && !cfg!(test) {
+    if ancien.exists() && !muet && !cfg!(test) {
         unsafe { crate::retirer::corbeille(&[ancien.into()]) };
     }
     // Pas de corbeille ici : gardée à côté, jamais effacée.
@@ -675,7 +713,7 @@ fn preparer(racine: &Path, exe: &OsStr, zip: &[u8], version: &str, ici: &str, li
         })?;
         (|| {
             ecrire_neuf(&maj.join("liste.txt"), liste.join("\n").as_bytes())?;
-            ranger(&ancien)?;
+            ranger(&ancien, false)?;
             for copie in [ancien.join(exe), maj.join(RELAIS)] {
                 std::fs::copy(racine.join(exe), &copie)?;
                 inscriptible(&copie)?;
@@ -870,13 +908,20 @@ fn echanger(racine: &Path, exe: &OsStr, patience: Duration) -> io::Result<()> {
     // Tenu (autre copie, antivirus) : à savoir avant de déplacer quoi que ce soit.
     inscriptible(&racine.join(exe))?;
     insister(patience, || std::fs::OpenOptions::new().write(true).open(racine.join(exe)))?;
+    echanger_liste(racine, patience)?;
+    insister(patience, || std::fs::rename(neuf.join(EXE), racine.join(exe)))
+}
+
+/// Tout sauf le programme.
+fn echanger_liste(racine: &Path, patience: Duration) -> io::Result<()> {
+    let (neuf, ancien) = (racine.join(DOSSIER).join("nouveau"), racine.join(DOSSIER).join("ancien"));
     for n in liste(racine)? {
         if racine.join(&n).try_exists()? {
             deplacer(&racine.join(&n), &ancien.join(&n), patience)?;
         }
         deplacer(&neuf.join(&n), &racine.join(&n), patience)?;
     }
-    insister(patience, || std::fs::rename(neuf.join(EXE), racine.join(exe)))
+    Ok(())
 }
 
 /// Remet l'ancienne version, où que l'échange se soit arrêté. Sans `exe` : le programme en place est déjà l'ancien.

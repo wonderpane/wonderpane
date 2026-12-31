@@ -7,7 +7,7 @@ use std::net::TcpListener;
 use zip::write::SimpleFileOptions;
 
 /// Un autre essai (cadrage des textes) change la langue pendant que ceux-ci tournent.
-trait Dit {
+pub(super) trait Dit {
     fn dit(&self, en: &str, fr: &str) -> bool;
 }
 impl Dit for String {
@@ -16,7 +16,7 @@ impl Dit for String {
     }
 }
 
-struct Dossier(PathBuf);
+pub(super) struct Dossier(PathBuf);
 impl std::ops::Deref for Dossier {
     type Target = Path;
     fn deref(&self) -> &Path {
@@ -29,7 +29,7 @@ impl Drop for Dossier {
     }
 }
 
-fn dossier() -> Dossier {
+pub(super) fn dossier() -> Dossier {
     static N: AtomicU32 = AtomicU32::new(0);
     let t = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
     let d = std::env::temp_dir().join(format!("wp-maj-{t}-{}", N.fetch_add(1, Ordering::Relaxed)));
@@ -38,7 +38,7 @@ fn dossier() -> Dossier {
 }
 
 /// Un zip dont tous les noms sont dans `Wonderpane/`.
-fn fabriquer(entrees: &[(&str, &[u8])]) -> Vec<u8> {
+pub(super) fn fabriquer(entrees: &[(&str, &[u8])]) -> Vec<u8> {
     fabriquer_dans(RACINE_ZIP, entrees)
 }
 
@@ -51,9 +51,9 @@ fn fabriquer_dans(racine: &str, entrees: &[(&str, &[u8])]) -> Vec<u8> {
     z.finish().unwrap().into_inner()
 }
 
-const SAIN: [(&str, &[u8]); 4] = [("Wonderpane.exe", b"MZ neuf"), ("version.txt", b"2.0.0\r\n"), ("README.md", b"neuf"), ("images/themes/a/ciel.jpeg", b"neuf")];
+pub(super) const SAIN: [(&str, &[u8]); 4] = [("Wonderpane.exe", b"MZ neuf"), ("version.txt", b"2.0.0\r\n"), ("README.md", b"neuf"), ("images/themes/a/ciel.jpeg", b"neuf")];
 
-fn sain() -> Vec<u8> {
+pub(super) fn sain() -> Vec<u8> {
     fabriquer(&SAIN)
 }
 
@@ -166,7 +166,7 @@ fn hors_ligne_ou_depot_absent_un_simple_message() {
 
 #[test]
 fn une_fois_par_jour_plus_tard_et_ignorer() {
-    let mut e = Etat { lu: true, m: Memoire::default(), travail: None, message: String::new(), a_la_main: false };
+    let mut e = Etat { lu: true, m: Memoire::default(), travail: None, message: String::new(), a_la_main: false, signalee: String::new() };
     assert!(e.due(true, 100) && !e.due(false, 100));
     e.m.jour = 100;
     assert!(!e.due(true, 100) && e.due(true, 101));
@@ -185,6 +185,39 @@ fn une_fois_par_jour_plus_tard_et_ignorer() {
     let m: Memoire = serde_json::from_str(&serde_json::to_string(&e.m).unwrap()).unwrap();
     assert_eq!(m.offre, e.m.offre);
     assert!(offre(1).valable("1.0.0") && !offre(1).valable("2.0.0") && !Offre { etiquette: "../x".into(), ..offre(1) }.valable("1.0.0"));
+}
+
+#[test]
+fn une_notification_par_jour_et_par_version() {
+    let neuf = |m| Etat { lu: true, m, travail: None, message: String::new(), a_la_main: false, signalee: String::new() };
+    // Un redémarrage : maj.json est relu, rien d'autre ne reste.
+    let relance = |e: &Etat| neuf(serde_json::from_str(&serde_json::to_string(&e.m).unwrap()).unwrap());
+    let mut e = neuf(Memoire::default());
+    assert_eq!(e.a_signaler(100), None);
+    e.m.offre = Some(offre(1));
+    assert_eq!(e.a_signaler(100).as_deref(), Some("2.0.0"));
+    // Une fois par lancement, même le lendemain.
+    assert!(e.a_signaler(100).is_none() && e.a_signaler(101).is_none());
+    // Même version, même jour, après un redémarrage ; puis le lendemain.
+    assert_eq!(relance(&e).a_signaler(100), None);
+    assert_eq!(relance(&e).a_signaler(101).as_deref(), Some("2.0.0"));
+    // Une autre version, le même jour.
+    e.m.offre = Some(Offre { version: "2.1.0".into(), etiquette: "v2.1.0".into(), ..offre(1) });
+    assert_eq!(e.a_signaler(100).as_deref(), Some("2.1.0"));
+    // « Plus tard », puis « Ignorer », même remontrée par une recherche à la main.
+    let mut e = relance(&e);
+    e.m.plus_tard = 102;
+    assert_eq!(e.a_signaler(102), None);
+    e.m.ignoree = "2.1.0".into();
+    assert_eq!(e.a_signaler(103), None);
+    e.a_la_main = true;
+    assert_eq!(e.a_signaler(103), None);
+}
+
+#[test]
+fn un_ancien_maj_json_se_relit() {
+    let m: Memoire = serde_json::from_str(r#"{"jour":100,"plus_tard":99,"ignoree":"1.5.0","offre":null}"#).unwrap();
+    assert_eq!((m.jour, m.plus_tard, m.ignoree.as_str(), m.bulle, m.bulle_version.as_str()), (100, 99, "1.5.0", 0, ""));
 }
 
 /// Tant que la vraie clé n'est pas là, un programme normal n'installe rien, et n'accepte que GitHub.
@@ -250,7 +283,7 @@ fn installation(d: &Path) {
     }
 }
 
-fn lu(p: PathBuf) -> String {
+pub(super) fn lu(p: PathBuf) -> String {
     std::fs::read_to_string(&p).unwrap_or_else(|e| format!("{} : {e}", p.display()))
 }
 
@@ -387,7 +420,7 @@ fn dossier_non_modifiable_explique_quoi_faire() {
 
 // ---------------------------------------------------------------- échange et retour en arrière
 
-const VITE: Duration = Duration::from_millis(600);
+pub(super) const VITE: Duration = Duration::from_millis(600);
 
 #[test]
 fn echange_puis_retour() {
@@ -540,7 +573,7 @@ fn le_menage_ne_retire_que_nos_fichiers() {
 // ---------------------------------------------------------------- programme tenu, relais perdu, réglages
 
 /// Ouvert en lecture seule partagée, comme par un antivirus : ni remplacé, ni renommé.
-fn tenir(p: PathBuf) -> std::fs::File {
+pub(super) fn tenir(p: PathBuf) -> std::fs::File {
     use std::os::windows::fs::OpenOptionsExt;
     std::fs::OpenOptions::new().read(true).share_mode(1).open(p).unwrap()
 }

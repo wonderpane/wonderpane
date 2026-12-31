@@ -12,8 +12,6 @@ use crate::commun::{self, THEMES};
 use crate::langue::tr;
 use crate::nouveaute;
 
-/// Réservés à la version `perso`, même si leurs images sont là.
-const PRIVES: [&str; 3] = ["cortex", "topographie", "encre"];
 /// Couleurs écrites dans le code des pages (titre, texte, texte doux, bordure, carte), que `[couleurs]` remplace.
 pub const COULEURS: [u32; 5] = [0xecd7a4, 0xf1e6cc, 0xc9b68f, 0xb8965c, 0x070c18];
 static PALETTE: [AtomicU32; 5] = [
@@ -79,10 +77,6 @@ impl Theme {
 
     pub fn images_annoncees(&self) -> impl Iterator<Item = &String> {
         self.images.values()
-    }
-
-    pub fn visible(&self) -> bool {
-        cfg!(feature = "perso") || !PRIVES.contains(&self.id.as_str())
     }
 }
 
@@ -368,9 +362,9 @@ fn tous() -> Vec<&'static Theme> {
     TOUS.read().map(|l| l.clone()).unwrap_or_default()
 }
 
-/// Les thèmes à proposer dans cette version, avec leur rang.
+/// Les thèmes proposés, avec leur rang.
 pub fn liste() -> Vec<(usize, &'static Theme)> {
-    tous().into_iter().enumerate().filter(|(_, t)| t.visible()).collect()
+    tous().into_iter().enumerate().collect()
 }
 
 pub fn theme(rang: usize) -> &'static Theme {
@@ -383,9 +377,9 @@ pub fn rang(id: &str) -> Option<usize> {
     liste().into_iter().find(|(_, t)| t.id.eq_ignore_ascii_case(id)).map(|(i, _)| i)
 }
 
-/// Un rang utilisable : un thème inconnu ou réservé rend le steampunk.
+/// Un rang utilisable : un thème inconnu rend le steampunk.
 pub fn valide(rang: usize) -> usize {
-    if tous().get(rang).is_some_and(|t| t.visible()) { rang } else { 5 }
+    if rang < tous().len() { rang } else { 5 }
 }
 
 /// Les couleurs du thème courant prennent la place de celles écrites dans les pages.
@@ -406,8 +400,7 @@ mod tests {
     #[test]
     fn les_themes_livres_se_lisent() {
         let racine = Path::new(env!("CARGO_MANIFEST_DIR")).join("images").join("themes");
-        // Le dépôt public n'a que les trois thèmes publics.
-        for (rang, (id, _)) in THEMES.iter().enumerate().filter(|(_, t)| cfg!(feature = "perso") || !PRIVES.contains(&t.0)) {
+        for (rang, (id, _)) in THEMES.iter().enumerate() {
             let t = lire_dossier(&racine.join(id), id, Some(rang)).unwrap_or_else(|| panic!("{id}"));
             assert!(t.ciel.is_some() && t.musique.is_some() && t.atelier.is_some(), "{id}");
             assert!(t.images_annoncees().all(|f| t.dossier.join(f).is_file()), "{id}");

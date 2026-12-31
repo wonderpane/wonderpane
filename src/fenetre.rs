@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -213,21 +213,22 @@ unsafe fn preparer_fenetre() -> Option<HWND> {
     Some(f)
 }
 
-/// Une nouvelle version trouvée par la recherche quotidienne : les réglages s'ouvrent sur elle, une fois par
-/// lancement, sans prendre le clavier (seul le bouton de la barre des tâches clignote). L'appelant écarte les
-/// jeux et les pleins écrans.
-pub fn proposer_maj() {
-    static FAIT: AtomicBool = AtomicBool::new(false);
-    if poignee().is_some() || FAIT.load(Ordering::Relaxed) || !crate::maj::etat().proposer {
-        return;
-    }
-    FAIT.store(true, Ordering::Relaxed);
+/// La section de la mise à jour : clic sur la notification de l'icône, ou ligne de son menu.
+pub fn voir_maj() {
     lire(|e| (e.onglet, e.defile) = (4, 0));
     unsafe {
-        let Some(f) = preparer_fenetre() else { return };
+        let f = if let Some(f) = poignee() {
+            let _ = ShowWindow(f, SW_RESTORE);
+            construire();
+            ajuster_hauteur(f);
+            f
+        } else {
+            let Some(f) = preparer_fenetre() else { return };
+            let _ = ShowWindow(f, SW_SHOW);
+            f
+        };
         defiler(f, lire(|e| e.maj_haut));
-        let _ = ShowWindow(f, SW_SHOWNOACTIVATE);
-        let _ = FlashWindowEx(&FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd: f, dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: 3, dwTimeout: 0 });
+        let _ = SetForegroundWindow(f);
     }
 }
 
@@ -1239,6 +1240,10 @@ unsafe fn rafraichir_maj(f: HWND) {
     let (cible, avant) = lire(|e| (e.maj_texte, e.maj_vue.clone()));
     let Some(avant) = avant.filter(|_| cible != 0) else { return };
     let v = crate::maj::etat();
+    if v.offre.is_some() {
+        // Déjà sous les yeux : plus de notification pour cette version aujourd'hui.
+        let _ = crate::maj::a_signaler();
+    }
     if (&avant.offre, avant.occupe, avant.proposer) != (&v.offre, v.occupe, v.proposer) {
         construire();
         ajuster_hauteur(f);

@@ -1,0 +1,41 @@
+# Thème livré. Format : docs\Créer un thème.md
+format = 1
+id = "wonderpane.topographie"
+version = "1.0.0"
+version_min = "0.6.0"
+nom = "Night topography"
+nom_fr = "Topographie nocturne"
+phrase = "Night map with contour lines"
+phrase_fr = "Carte de nuit et courbes de niveau"
+auteur = "Wonderpane"
+licence = "CC0-1.0, images créées avec une IA"
+style = 3
+chat = "topographie"
+
+[couleurs]
+titre = "#ecd7a4"
+texte = "#f1e6cc"
+texte_doux = "#c9b68f"
+bordure = "#b8965c"
+carte = "#070c18"
+
+[images]
+atelier = "atelier.jpeg"
+cerveau = "cerveau.jpeg"
+ciel = "ciel.jpeg"
+musique = "musique.jpeg"
+perfs = "perfs.jpeg"
+
+[zones.ciel]
+centre = [0.487, 0.5]
+rayon = 0.18
+panneau = [0.694, 0.274, 0.896, 0.838]
+
+[zones.musique]
+centre = [0.471, 0.5]
+rayon = 0.16
+panneau = [0.695, 0.276, 0.897, 0.628]
+
+[zones.atelier]
+etabli = [0.265, 0.3, 0.6, 0.8]
+panneau = [0.694, 0.274, 0.896, 0.838]

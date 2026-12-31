@@ -19,7 +19,7 @@
 Each screen shows its own page, or alternates between several.
 
 ## Also
-- Three themes: Steampunk, Bokeh & dew, Celestial astrolabe. Import others as a `.zip` of images, and export a picture of your desktop with example data.
+- Six themes: Steampunk, Bokeh & dew, Celestial astrolabe, Cortex & synapses, Ink & gold leaf, Night topography. Import others as a `.zip` of images, and export a picture of your desktop with example data.
 - A companion lives on your desktop. You can turn it off. It can also be built from a photo of your pet, by copying prompts into the image AI of your choice.
 - Other programs can make it speak: `Wonderpane.exe --message "Build finished"`.
 - **Open my AI**: double-click the companion to open the website, application or terminal agent you chose.
@@ -28,16 +28,23 @@ Each screen shows its own page, or alternates between several.
 - English and French. °C or °F. Screens are recognised by name, and the layout keeps clear of the taskbar.
 
 ## Install
-Unzip, put the `Wonderpane` folder somewhere it can stay (Documents, for example), keep it whole and run the program in it. No installer. Windows 10 or 11, 64-bit. A first window asks for your city, a theme and a page per screen. The program is not code-signed, so Windows SmartScreen may warn you the first time. It then starts with Windows: to stop that, open Settings, **System**, and untick **Start with Windows**.
+Windows 10 or 11, 64-bit. On the [download page](https://github.com/wonderpane/wonderpane/releases/latest), choose one:
+
+- **`Wonderpane-…-setup.exe`** (simplest): double-click, confirm. It installs for your account only, in `%LOCALAPPDATA%\Programs\Wonderpane`, without administrator rights, with a Start menu shortcut. Running a newer setup updates that copy and keeps your settings.
+- **`Wonderpane-…-windows-x64.zip`** (nothing to install): unzip, put the `Wonderpane` folder somewhere it can stay (Documents, for example), keep it whole and run the program in it.
+
+The program is not code-signed (a certificate costs money), so Windows SmartScreen may say "Windows protected your PC". If you downloaded it from the page above, choose **More info**, then **Run anyway**; if you prefer not to, you can [build it yourself](#build-from-source).
+
+A first window asks for your city, a theme and a page per screen. Wonderpane then starts with Windows: to stop that, open Settings, **System**, and untick **Start with Windows**.
 
 ## Updates and feedback
-Once a day at most, Wonderpane asks GitHub whether a newer version exists. When there is one, the settings open on **System** with its version, its changes and its size: **Update**, **Later** or **Skip this version**. Nothing is downloaded or installed until you click **Update**; the download is checked (signature) before anything is replaced, and the previous version is put back if the new one does not start. Your own files in the folder are left alone. Replaced files are kept in `wonderpane-maj\ancien`, next to the program, and go to the Recycle Bin at the following update. No administrator rights are needed, but the program's folder must be writable.
+Once a day at most, Wonderpane asks GitHub whether a newer version exists. When there is one, a small notification appears near the clock; click it to open **System** with its version, its changes and its size: **Update**, **Later** or **Skip this version**. Nothing is downloaded or installed until you click **Update**; the download is checked (signature) before anything is replaced, and the previous version is put back if the new one does not start. Your own files in the folder are left alone. Replaced files are kept in `wonderpane-maj\ancien`, next to the program, and go to the Recycle Bin at the following update. No administrator rights are needed, but the program's folder must be writable.
 
 In the same place: **Check now**, **Receive test versions** (off by default), and the daily check, which you can untick.
 
 **Give feedback** opens a new GitHub issue in your browser with a short template (a GitHub account is needed to send it). Nothing about your PC is attached: paste the diagnostic yourself if you wish.
 
-To remove it: Settings, **Remove everything…**, then delete the folder.
+To remove it: Settings, **Remove everything…**. If you used the setup, that uninstalls it, as does **Installed apps** in Windows Settings; files you added to its folder stay. If you used the zip, then delete the folder. Moved from the zip to the setup? Just delete the old folder.
 
 ## What it costs your PC
 Measured on 30 December 2026 on one PC (AMD Ryzen 7 3800X, NVIDIA RTX 2080), three screens all uncovered, showing Music, Clock and Performance. Median of three 2-minute runs; indicative only.
@@ -47,7 +54,7 @@ Measured on 30 December 2026 on one PC (AMD Ryzen 7 3800X, NVIDIA RTX 2080), thr
 | Processor, share of **one** core | 2.4 % |
 | Private memory | 192 MB |
 | Graphics card (3D engine) | 0.2 % |
-| Download | about 20 MB |
+| Download | about 37 MB |
 
 Screens covered by a window are not drawn, and a game in exclusive full screen stops its screen and slows or stops the others. On battery, in energy saver, over Remote Desktop or with Windows animations off, the picture is updated only every two seconds. A light mode is turned on at first launch on modest PCs.
 
@@ -97,7 +104,7 @@ Code: [MIT](LICENSE). Images: [CC0, created with an AI](LICENSE-IMAGES.md). Font
 Chaque écran affiche sa page, ou en alterne plusieurs.
 
 ## Et aussi
-- Trois thèmes : Steampunk, Bokeh & rosée, Astrolabe céleste. D'autres s'importent en `.zip` d'images ; une image de votre bureau (données d'exemple) peut être exportée.
+- Six thèmes : Steampunk, Bokeh & rosée, Astrolabe céleste, Cortex & synapses, Encre & feuille d'or, Topographie nocturne. D'autres s'importent en `.zip` d'images ; une image de votre bureau (données d'exemple) peut être exportée.
 - Un compagnon vit sur le bureau. Vous pouvez l'éteindre. Il peut aussi être fabriqué à partir d'une photo de votre animal, en copiant des textes dans l'IA d'images de votre choix.
 - D'autres programmes peuvent le faire parler : `Wonderpane.exe --message "Compilation terminée"`.
 - **Ouvrir mon IA** : un double-clic sur le compagnon ouvre le site, l'application ou l'agent en terminal choisi.
@@ -106,16 +113,23 @@ Chaque écran affiche sa page, ou en alterne plusieurs.
 - Français et anglais. °C ou °F. Les écrans sont reconnus par leur nom et la mise en page évite la barre des tâches.
 
 ## Installer
-Décompressez, rangez le dossier `Wonderpane` à un endroit où il restera (Documents, par exemple), gardez-le entier et lancez le programme qu'il contient. Pas d'installateur. Windows 10 ou 11, 64 bits. Une première fenêtre demande votre ville, un thème et une page par écran. Le programme n'est pas signé : Windows SmartScreen peut avertir au premier lancement. Il démarre ensuite avec Windows : pour l'en empêcher, ouvrez les réglages, **Système**, et décochez **Démarrer avec Windows**.
+Windows 10 ou 11, 64 bits. Sur la [page de téléchargement](https://github.com/wonderpane/wonderpane/releases/latest), au choix :
+
+- **`Wonderpane-…-setup.exe`** (le plus simple) : double-cliquez, confirmez. Il s'installe pour votre compte seulement, dans `%LOCALAPPDATA%\Programs\Wonderpane`, sans droits d'administrateur, avec un raccourci dans le menu Démarrer. Lancer un setup plus récent met cette copie à niveau et garde vos réglages.
+- **`Wonderpane-…-windows-x64.zip`** (rien à installer) : décompressez, rangez le dossier `Wonderpane` à un endroit où il restera (Documents, par exemple), gardez-le entier et lancez le programme qu'il contient.
+
+Le programme n'est pas signé (un certificat est payant) : Windows SmartScreen peut afficher « Windows a protégé votre ordinateur ». Si vous l'avez téléchargé depuis la page ci-dessus, choisissez **Informations complémentaires**, puis **Exécuter quand même** ; si vous préférez l'éviter, vous pouvez le [compiler vous-même](#compiler).
+
+Une première fenêtre demande votre ville, un thème et une page par écran. Wonderpane démarre ensuite avec Windows : pour l'en empêcher, ouvrez les réglages, **Système**, et décochez **Démarrer avec Windows**.
 
 ## Mises à jour et avis
-Une fois par jour au plus, Wonderpane demande à GitHub s'il existe une version plus récente. S'il y en a une, les réglages s'ouvrent sur **Système** avec son numéro, ses changements et sa taille : **Mettre à jour**, **Plus tard** ou **Ignorer cette version**. Rien n'est téléchargé ni installé sans un clic sur **Mettre à jour** ; le téléchargement est contrôlé (signature) avant tout remplacement, et l'ancienne version est remise en place si la nouvelle ne démarre pas. Vos propres fichiers dans ce dossier ne sont pas touchés. Les fichiers remplacés sont gardés dans `wonderpane-maj\ancien`, à côté du programme, et vont à la corbeille à la mise à jour suivante. Aucun droit d'administrateur n'est demandé, mais le dossier du programme doit être modifiable.
+Une fois par jour au plus, Wonderpane demande à GitHub s'il existe une version plus récente. S'il y en a une, une petite notification apparaît près de l'horloge ; un clic ouvre **Système** avec son numéro, ses changements et sa taille : **Mettre à jour**, **Plus tard** ou **Ignorer cette version**. Rien n'est téléchargé ni installé sans un clic sur **Mettre à jour** ; le téléchargement est contrôlé (signature) avant tout remplacement, et l'ancienne version est remise en place si la nouvelle ne démarre pas. Vos propres fichiers dans ce dossier ne sont pas touchés. Les fichiers remplacés sont gardés dans `wonderpane-maj\ancien`, à côté du programme, et vont à la corbeille à la mise à jour suivante. Aucun droit d'administrateur n'est demandé, mais le dossier du programme doit être modifiable.
 
 Au même endroit : **Vérifier maintenant**, **Recevoir les versions d'essai** (éteint par défaut), et la vérification quotidienne, que vous pouvez décocher.
 
 **Donner mon avis** ouvre une nouvelle remarque GitHub dans votre navigateur, avec un modèle court (l'envoi demande un compte GitHub). Rien de votre PC n'est joint : collez vous-même le diagnostic si vous le souhaitez.
 
-Pour l'enlever : réglages, **Tout retirer…**, puis supprimez le dossier.
+Pour l'enlever : réglages, **Tout retirer…**. Avec le setup, cela le désinstalle, tout comme **Applications installées** dans les Paramètres de Windows ; les fichiers ajoutés à son dossier restent. Avec le zip, supprimez ensuite le dossier. Passé du zip au setup ? Supprimez seulement l'ancien dossier.
 
 ## Consommation
 Mesuré le 30 décembre 2026 sur un seul PC (AMD Ryzen 7 3800X, NVIDIA RTX 2080), trois écrans dégagés, avec Musique, Horloge et Performances. Médiane de trois essais de 2 minutes ; chiffres indicatifs.
@@ -125,7 +139,7 @@ Mesuré le 30 décembre 2026 sur un seul PC (AMD Ryzen 7 3800X, NVIDIA RTX 2080)
 | Processeur, part d'**un** cœur | 2,4 % |
 | Mémoire privée | 192 Mo |
 | Carte graphique (moteur 3D) | 0,2 % |
-| Téléchargement | environ 20 Mo |
+| Téléchargement | environ 37 Mo |
 
 Les écrans couverts par une fenêtre ne sont pas dessinés ; un jeu en plein écran exclusif arrête son écran et ralentit ou arrête les autres. Sur batterie, en économie d'énergie, en bureau à distance ou avec les animations de Windows éteintes, l'image n'est mise à jour que toutes les deux secondes. Un mode léger s'allume au premier lancement sur un PC modeste.
 

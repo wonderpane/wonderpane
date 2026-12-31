@@ -1,0 +1,41 @@
+# Thème livré. Format : docs\Créer un thème.md
+format = 1
+id = "wonderpane.cortex"
+version = "1.0.0"
+version_min = "0.6.0"
+nom = "Cortex & synapses"
+nom_fr = "Cortex & synapses"
+phrase = "A living network of glowing neurons"
+phrase_fr = "Un réseau vivant de neurones lumineux"
+auteur = "Wonderpane"
+licence = "CC0-1.0, images créées avec une IA"
+style = 1
+chat = "cortex"
+
+[couleurs]
+titre = "#ecd7a4"
+texte = "#f1e6cc"
+texte_doux = "#c9b68f"
+bordure = "#b8965c"
+carte = "#070c18"
+
+[images]
+atelier = "atelier.jpeg"
+cerveau = "cerveau.jpeg"
+ciel = "ciel.jpeg"
+musique = "musique.jpeg"
+perfs = "perfs.jpeg"
+
+[zones.ciel]
+centre = [0.44, 0.53]
+rayon = 0.21
+panneau = [0.701, 0.289, 0.891, 0.826]
+
+[zones.musique]
+centre = [0.47, 0.5]
+rayon = 0.132
+panneau = [0.668, 0.371, 0.892, 0.632]
+
+[zones.atelier]
+etabli = [0.21, 0.18, 0.646, 0.78]
+panneau = [0.699, 0.272, 0.89, 0.828]

@@ -68,13 +68,13 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, TerminateProcess};
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -155,6 +155,40 @@ pub unsafe fn autostart_set(on: bool) {
     if config::profil().is_some() {
         return;
     }
+    // Un choix fait à la main remplace celui gardé par une désinstallation.
+    if let Some(d) = config::dossier() {
+        let _ = std::fs::remove_file(d.join(retirer::TEMOIN));
+    }
+    if on {
+        if let Ok(exe) = std::env::current_exe() {
+            autostart_vers(Some(&exe));
+        }
+    } else {
+        autostart_vers(None);
+    }
+}
+
+/// L'entrée de démarrage vise-t-elle ce programme, et non une autre copie ? Un chemin qui n'existe plus ne sert à personne.
+pub unsafe fn autostart_vise(exe: &std::path::Path) -> bool {
+    let (mut t, mut n) = ([0u16; 4096], 8192);
+    if config::profil().is_some() || RegGetValueW(HKEY_CURRENT_USER, RUNKEY, nom::TITRE, RRF_RT_REG_SZ, None, Some(t.as_mut_ptr() as *mut _), Some(&mut n)).is_err() {
+        return false;
+    }
+    let commande = String::from_utf16_lossy(&t[..(n as usize / 2).saturating_sub(1)]);
+    let cible = std::path::Path::new(programme_de(&commande));
+    maj::installation::meme(cible, exe) || !cible.exists()
+}
+
+/// `"C:\dossier\programme.exe" --demarrage` : le chemin seul.
+fn programme_de(commande: &str) -> &str {
+    match commande.strip_prefix('"') {
+        Some(c) => c.split('"').next().unwrap_or(c),
+        None => commande.strip_suffix("--demarrage").unwrap_or(commande).trim(),
+    }
+}
+
+/// Le programme que Windows lance à l'ouverture de session. Le setup y met la copie installée à la place d'une copie portable.
+pub unsafe fn autostart_vers(exe: Option<&std::path::Path>) {
     let mut k = HKEY(std::ptr::null_mut());
     if RegCreateKeyExW(
         HKEY_CURRENT_USER,
@@ -171,15 +205,13 @@ pub unsafe fn autostart_set(on: bool) {
     {
         return;
     }
-    if on {
-        if let Ok(exe) = std::env::current_exe() {
-            let cmd = format!("\"{}\" --demarrage", exe.display());
-            let mut bytes: Vec<u8> = Vec::new();
-            for u in cmd.encode_utf16().chain(std::iter::once(0u16)) {
-                bytes.extend_from_slice(&u.to_le_bytes());
-            }
-            let _ = RegSetValueExW(k, nom::TITRE, None, REG_SZ, Some(&bytes));
+    if let Some(exe) = exe {
+        let cmd = format!("\"{}\" --demarrage", exe.display());
+        let mut bytes: Vec<u8> = Vec::new();
+        for u in cmd.encode_utf16().chain(std::iter::once(0u16)) {
+            bytes.extend_from_slice(&u.to_le_bytes());
         }
+        let _ = RegSetValueExW(k, nom::TITRE, None, REG_SZ, Some(&bytes));
     } else {
         let _ = RegDeleteValueW(k, nom::TITRE);
     }
@@ -258,6 +290,29 @@ unsafe fn tray_remove(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
+/// Le survol de l'icône dit qu'une version attend : utile quand les notifications de Windows sont coupées.
+unsafe fn tray_survol(hwnd: HWND) {
+    static DIT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let nom = nom::NOM;
+    let texte = match maj::etat().offre {
+        Some(o) if langue::anglais() => format!("{nom}: update to {} available", o.version),
+        Some(o) => format!("{nom} : mise à jour {} disponible", o.version),
+        None => nom.to_string(),
+    };
+    let Ok(mut dit) = DIT.lock() else { return };
+    if *dit == texte {
+        return;
+    }
+    let mut nid = tray_data(hwnd);
+    nid.uFlags = NIF_TIP;
+    for (i, c) in texte.encode_utf16().enumerate().take(127) {
+        nid.szTip[i] = c;
+    }
+    if Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+        *dit = texte;
+    }
+}
+
 /// Premier identifiant des actions du portefeuille dans le menu.
 #[cfg(feature = "perso")]
 const MENU_PORTEFEUILLE: usize = 900;
@@ -265,6 +320,10 @@ const MENU_PORTEFEUILLE: usize = 900;
 unsafe fn show_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else { return };
     let pause = if en_pause() { tr("Resume", "Reprendre") } else { "Pause" };
+    if let Some(o) = maj::etat().offre {
+        let ligne = if langue::anglais() { format!("Update to {}", o.version) } else { format!("Mettre à jour vers {}", o.version) };
+        let _ = AppendMenuW(menu, MF_STRING, 5, &HSTRING::from(ligne));
+    }
     let _ = AppendMenuW(menu, MF_STRING, 1, &HSTRING::from(tr("Settings", "Réglages")));
     let _ = AppendMenuW(menu, MF_STRING, chat::CMD_AGENT as usize, &HSTRING::from(tr("Open my AI", "Ouvrir mon IA")));
     let _ = AppendMenuW(menu, MF_STRING, 2, &HSTRING::from(pause));
@@ -295,6 +354,7 @@ unsafe fn show_menu(hwnd: HWND) {
         2 => basculer_pause(),
         3 => PostQuitMessage(0),
         4 => basculer_masque(),
+        5 => fenetre::voir_maj(),
         #[cfg(feature = "perso")]
         n if (MENU_PORTEFEUILLE as i32..(MENU_PORTEFEUILLE + bourse::portefeuille::ACTIONS.len()) as i32).contains(&n) => {
             bourse::portefeuille::lancer(n as usize - MENU_PORTEFEUILLE)
@@ -1335,9 +1395,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let c = config();
             maj::tic(c.avis_version, c.versions_essai);
             // Une nouvelle version ne se montre ni en jeu, ni en plein écran, ni session verrouillée.
-            if c.avis_version && !busy() && !avec(|a| a.locked).unwrap_or(true) && accueil::poignee().is_none() {
-                fenetre::proposer_maj();
+            if c.avis_version && !busy() && !avec(|a| a.locked).unwrap_or(true) && accueil::poignee().is_none() && fenetre::poignee().is_none() {
+                message::annoncer_maj(hwnd);
             }
+            tray_survol(hwnd);
             LRESULT(0)
         }
         WM_TIMER if wp.0 == MINUTERIE_MESSAGES => {
@@ -1380,6 +1441,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             match (lp.0 as u32) & 0xFFFF {
                 WM_LBUTTONUP => fenetre::ouvrir(),
                 WM_RBUTTONUP => show_menu(hwnd),
+                NIN_BALLOONUSERCLICK if message::bulle_finie() => fenetre::voir_maj(),
+                NIN_BALLOONTIMEOUT => {
+                    message::bulle_finie();
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -1410,6 +1475,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Err(_) => false,
             });
             if is_tray {
+                // Tant que la fenêtre existe : après, Windows ne retrouve plus l'icône.
+                tray_remove(hwnd);
                 PostQuitMessage(0);
             }
             LRESULT(0)
@@ -1503,6 +1570,7 @@ unsafe fn run() -> Result<()> {
     if !maj::demarrer() {
         return Ok(());
     }
+    maj::installation::suivre();
     // Le relais attend de voir cette version tourner : ni question, ni attente qui passerait pour un échec.
     let essai_maj = maj::en_attente();
     for _ in 0..120 {
@@ -1658,7 +1726,7 @@ unsafe fn run() -> Result<()> {
 }
 
 fn main() {
-    if maj::relais() {
+    if maj::relais() || maj::installation::traiter() {
         return;
     }
     if let Err(e) = unsafe { run() } {
@@ -1681,6 +1749,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn le_programme_lance_au_demarrage() {
+        assert_eq!(programme_de(r#""D:\mes programmes\W.exe" --demarrage"#), r"D:\mes programmes\W.exe");
+        assert_eq!(programme_de(r"D:\mes programmes\W.exe --demarrage"), r"D:\mes programmes\W.exe");
+        assert_eq!(programme_de(""), "");
+    }
 
     #[test]
     fn pause_ecran_par_ecran() {

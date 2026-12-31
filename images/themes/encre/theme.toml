@@ -1,0 +1,41 @@
+# Thème livré. Format : docs\Créer un thème.md
+format = 1
+id = "wonderpane.encre"
+version = "1.0.0"
+version_min = "0.6.0"
+nom = "Ink & gold leaf"
+nom_fr = "Encre & feuille d'or"
+phrase = "Black ink and touches of gold"
+phrase_fr = "Encre noire et touches d'or"
+auteur = "Wonderpane"
+licence = "CC0-1.0, images créées avec une IA"
+style = 4
+chat = "encre"
+
+[couleurs]
+titre = "#ecd7a4"
+texte = "#f1e6cc"
+texte_doux = "#c9b68f"
+bordure = "#b8965c"
+carte = "#070c18"
+
+[images]
+atelier = "atelier.jpeg"
+cerveau = "cerveau.jpeg"
+ciel = "ciel.jpeg"
+musique = "musique.jpeg"
+perfs = "perfs.jpeg"
+
+[zones.ciel]
+centre = [0.38, 0.5]
+rayon = 0.22
+panneau = [0.683, 0.232, 0.87, 0.865]
+
+[zones.musique]
+centre = [0.35, 0.5]
+rayon = 0.16
+panneau = [0.63, 0.365, 0.876, 0.639]
+
+[zones.atelier]
+etabli = [0.17, 0.235, 0.66, 0.65]
+panneau = [0.693, 0.229, 0.859, 0.866]

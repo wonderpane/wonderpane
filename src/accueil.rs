@@ -47,8 +47,9 @@ pub fn defauts(c: &mut Config, principal: &[bool]) {
     crate::scenes::initialiser(c);
 }
 
+/// Les thèmes livrés dans l'ordre des vignettes, le steampunk d'abord.
 fn themes() -> &'static [usize] {
-    if cfg!(feature = "perso") { &[5, 2, 0, 1, 3, 4] } else { &[5, 2, 0] }
+    &[5, 2, 0, 1, 3, 4]
 }
 
 fn nom_theme(i: usize) -> &'static str {

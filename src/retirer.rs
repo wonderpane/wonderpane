@@ -12,10 +12,13 @@ use crate::config;
 use crate::langue::{anglais, tr};
 use crate::nom::NOM;
 
+/// Laissé avec les réglages gardés quand le programme démarrait avec Windows : le setup, s'il revient, rétablit ce démarrage.
+pub const TEMOIN: &str = "demarrage.txt";
+
 /// Ce que le programme écrit dans son dossier. Le reste (fichiers ajoutés à la main) n'est pas touché.
 const FICHIERS: &[&str] = &[
     "reglages.ini", "reglages.ini.v1", "moniteurs.ini", "ia.ini", "agent.ini", "lieu.toml", "obsidian.toml", "nouveaute.txt", "maj.json", "maj.tmp", "iss.tle", "debug.txt",
-    "images.csv", "redemarrage.txt", "agent-example.txt", "exemple-agent.txt", "messages", "assistant", "chat", "themes",
+    "images.csv", "redemarrage.txt", TEMOIN, "agent-example.txt", "exemple-agent.txt", "messages", "assistant", "chat", "themes",
     "reglages.ini.avant-maj", "moniteurs.ini.avant-maj", "reglages.tmp", "ia.tmp", "agent.tmp", "lieu.tmp", "obsidian.tmp", "moniteurs.tmp",
 ];
 
@@ -63,47 +66,82 @@ pub unsafe fn corbeille(fichiers: &[PathBuf]) -> bool {
     SHFileOperationW(&mut o) == 0 && !o.fAnyOperationsAborted.as_bool()
 }
 
-unsafe fn demander(f: HWND, texte: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    MessageBoxW(Some(f), &HSTRING::from(texte), &HSTRING::from(tr("Remove everything", "Tout retirer")), style)
+unsafe fn demander(f: Option<HWND>, texte: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    MessageBoxW(f, &HSTRING::from(texte), &HSTRING::from(tr("Remove everything", "Tout retirer")), style | MB_SETFOREGROUND)
 }
 
-/// Demande, retire, puis arrête le programme. Ne revient que si on renonce.
+/// Demande, retire, puis arrête le programme. Ne revient que si on renonce, ou si la désinstallation prend la suite.
 pub unsafe fn tout_retirer(f: HWND) {
     if crate::maj::etat().occupe {
-        demander(f, tr("An update check or download is in progress. Wait until it ends, then try again.", "Une recherche ou un téléchargement de mise à jour est en cours. Attendez la fin, puis réessayez."), MB_OK | MB_ICONINFORMATION);
+        demander(Some(f), tr("An update check or download is in progress. Wait until it ends, then try again.", "Une recherche ou un téléchargement de mise à jour est en cours. Attendez la fin, puis réessayez."), MB_OK | MB_ICONINFORMATION);
         return;
     }
+    // Copie installée par le setup : la même désinstallation que depuis Windows. Elle pose ces questions et ferme ce programme.
+    if crate::maj::installation::demander_desinstallation() {
+        return;
+    }
+    let exe = std::env::current_exe().unwrap_or_default();
+    let mut fin = String::from(tr("Done. To finish, delete the program's folder.", "C'est fait. Pour finir, supprimez le dossier du programme."));
+    if let Some(installee) = crate::maj::installation::autre_copie() {
+        // Réglages et clés servent aussi à la copie installée : ils restent.
+        let question = tr(
+            "Remove this copy of Wonderpane?\n\nWonderpane is also installed on this PC, with the same settings and saved AI keys: they stay. Only this copy closes, and it will no longer start with Windows.\n\nTo remove the installed copy: Windows Settings, Installed apps.",
+            "Retirer cette copie de Wonderpane ?\n\nWonderpane est aussi installé sur ce PC, avec les mêmes réglages et les mêmes clés d'IA : ils restent. Seule cette copie se ferme et ne démarrera plus avec Windows.\n\nPour retirer la copie installée : Paramètres de Windows, Applications installées.",
+        );
+        if demander(Some(f), question, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
+            return;
+        }
+        // Le démarrage était voulu : la copie installée le reprend.
+        if crate::autostart_vise(&exe) {
+            crate::autostart_vers(Some(&installee));
+        }
+    } else {
+        let Some(effacer) = questionner(Some(f)) else { return };
+        if let Some(m) = oublier(effacer, crate::autostart_vise(&exe)) {
+            fin = m;
+        }
+    }
+    demander(Some(f), &fin, MB_OK | MB_ICONINFORMATION);
+    crate::arreter();
+}
+
+/// None : on renonce. Sinon, vrai s'il faut aussi jeter les réglages.
+pub unsafe fn questionner(f: Option<HWND>) -> Option<bool> {
     let question = if anglais() {
         format!("Remove {NOM} from this PC?\n\nIt will no longer start with Windows, its saved AI keys will be deleted, and it will close. Your original wallpaper comes back: it was never changed.\n\nThe next question is about your settings.")
     } else {
         format!("Retirer {NOM} de ce PC ?\n\nIl ne démarrera plus avec Windows, ses clés d'IA enregistrées seront effacées et il se fermera. Votre fond d'écran d'origine revient : il n'a jamais été modifié.\n\nLa question suivante porte sur vos réglages.")
     };
     if demander(f, &question, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
-        return;
+        return None;
     }
-    let dossier = config::dossier();
     let reglages = tr(
         "Also move your settings, imported themes and companions to the Recycle Bin?\n\nNo: they stay, in case you come back.",
         "Mettre aussi à la corbeille vos réglages, thèmes importés et compagnons ?\n\nNon : ils restent, au cas où vous reviendriez.",
     );
-    let effacer = match demander(f, reglages, MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) {
-        IDYES => true,
-        IDNO => false,
-        _ => return,
-    };
-    config::fermer();
-    crate::autostart_set(false);
-    retirer_cles();
-    let mut fin = String::from(tr("Done. To finish, delete the program's folder.", "C'est fait. Pour finir, supprimez le dossier du programme."));
-    if let Some(d) = dossier.filter(|_| effacer) {
-        if !corbeille(&a_jeter(&d)) {
-            fin = format!("{}\n{}", tr("Some settings could not be moved. They are here:", "Des réglages n'ont pas pu être déplacés. Ils sont ici :"), d.display());
-        }
-        // Seulement s'il est vide.
-        let _ = std::fs::remove_dir(&d);
+    match demander(f, reglages, MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) {
+        IDYES => Some(true),
+        IDNO => Some(false),
+        _ => None,
     }
-    demander(f, &fin, MB_OK | MB_ICONINFORMATION);
-    crate::arreter();
+}
+
+/// Démarrage avec Windows (s'il visait ce programme : `demarrage`), clés et, si `effacer`, réglages. Rend une phrase si des réglages n'ont pas pu être déplacés.
+pub unsafe fn oublier(effacer: bool, demarrage: bool) -> Option<String> {
+    let dossier = config::dossier();
+    config::fermer();
+    if demarrage {
+        if let Some(d) = dossier.as_ref().filter(|_| !effacer && crate::maj::active()) {
+            let _ = std::fs::write(d.join(TEMOIN), b"");
+        }
+        crate::autostart_set(false);
+    }
+    retirer_cles();
+    let d = dossier.filter(|_| effacer)?;
+    let echec = (!corbeille(&a_jeter(&d))).then(|| format!("{}\n{}", tr("Some settings could not be moved. They are here:", "Des réglages n'ont pas pu être déplacés. Ils sont ici :"), d.display()));
+    // Seulement s'il est vide.
+    let _ = std::fs::remove_dir(&d);
+    echec
 }
 
 #[cfg(test)]

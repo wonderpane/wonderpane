@@ -16,7 +16,7 @@ auteur = "Votre nom ou pseudonyme"
 licence = "CC0-1.0"
 # Style du graphe (option Obsidian) : 0 astrolabe, 2 bokeh, 5 steampunk (1, 3 et 4 existent aussi).
 style = 5
-# Costume du compagnon repris d'un thème livré : "astrolabe", "bokeh" ou "steampunk".
+# Costume du compagnon repris d'un thème livré : "astrolabe", "bokeh", "cortex", "encre", "steampunk" ou "topographie".
 chat = "steampunk"
 
 [couleurs]

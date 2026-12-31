@@ -3,12 +3,15 @@
 // Texte brut, 200 caractères au plus, fréquence limitée. Aucun port réseau, rien n'est exécuté.
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_INFO, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_MODIFY, NOTIFYICONDATAW};
+use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_INFO, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIIF_USER, NIM_MODIFY, NOTIFYICONDATAW};
+use windows::Win32::UI::WindowsAndMessaging::HICON;
 
+use crate::langue::{anglais, tr};
 use crate::messager;
 
 pub const MAX: usize = 200;
@@ -121,7 +124,30 @@ pub unsafe fn apporter(principale: HWND, texte: &str) {
     }
 }
 
+/// La notification à l'écran annonce-t-elle une mise à jour ? Seul ce clic-là ouvre quelque chose.
+static BULLE_MAJ: AtomicBool = AtomicBool::new(false);
+
+/// La notification affichée est cliquée ou passée : on l'oublie. Vrai si elle annonçait une mise à jour.
+pub fn bulle_finie() -> bool {
+    BULLE_MAJ.swap(false, Ordering::Relaxed)
+}
+
+/// Une nouvelle version, s'il faut l'annoncer. L'appelant écarte les jeux et les pleins écrans.
+pub unsafe fn annoncer_maj(principale: HWND) {
+    let Some(v) = crate::maj::a_signaler() else { return };
+    let nom = crate::nom::NOM;
+    let titre = if anglais() { format!("{nom} {v} is available") } else { format!("{nom} {v} est disponible") };
+    bulle(principale, &titre, tr("Click to see what's new and update.", "Cliquez pour voir les nouveautés et mettre à jour."), crate::make_icon().ok());
+    BULLE_MAJ.store(true, Ordering::Relaxed);
+}
+
 unsafe fn notifier(principale: HWND, texte: &str) {
+    bulle(principale, crate::nom::NOM, texte, None);
+}
+
+/// Une notification Windows partant de l'icône ; `icone` remplace le « i » d'information.
+unsafe fn bulle(principale: HWND, entete: &str, texte: &str, icone: Option<HICON>) {
+    BULLE_MAJ.store(false, Ordering::Relaxed);
     fn copier(vers: &mut [u16], s: &str) {
         let n = vers.len() - 1;
         for (d, c) in vers.iter_mut().zip(s.encode_utf16().take(n)) {
@@ -130,11 +156,15 @@ unsafe fn notifier(principale: HWND, texte: &str) {
     }
     let mut nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: principale, uID: 1, uFlags: NIF_INFO, ..Default::default() };
     let (mut titre, mut info) = ([0u16; 64], [0u16; 256]);
-    copier(&mut titre, crate::nom::NOM);
+    copier(&mut titre, entete);
     copier(&mut info, texte);
     nid.szInfoTitle = titre;
     nid.szInfo = info;
     nid.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+    if let Some(ic) = icone {
+        nid.hBalloonIcon = ic;
+        nid.dwInfoFlags = NIIF_USER | NIIF_RESPECT_QUIET_TIME;
+    }
     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
