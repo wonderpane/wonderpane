@@ -6,7 +6,8 @@ mod tenue;
 
 use crate::langue::tr;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::SeqCst};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::time::Instant;
 
 use windows::core::{BOOL, HSTRING};
@@ -36,11 +37,11 @@ const CMD_POURSUITE: u32 = 105;
 const CMD_SOL: u32 = 106;
 const CMD_DISCRET: u32 = 107;
 const CMD_COLLIER: u32 = 108;
-const CMD_ECRAN: u32 = 109;
 const CMD_TAILLE: u32 = 110; // 110..113
 const CMD_SPECIAL: u32 = 114;
 pub const CMD_AGENT: u32 = 115; // « Ouvrir mon IA »
-pub const CMD_FIN: u32 = 119;
+const CMD_ECRAN: u32 = 120; // 120 : écran principal, puis un par écran, de gauche à droite
+pub const CMD_FIN: u32 = CMD_ECRAN + crate::config::MAX_ECRANS as u32;
 pub const TAILLES: [u32; 4] = [70, 100, 130, 170];
 /// Message envoyé à la fenêtre principale quand on choisit une commande sur le chat.
 pub const WM_CHAT: u32 = WM_APP + 40;
@@ -49,20 +50,62 @@ static ACTIF: AtomicBool = AtomicBool::new(false);
 static VIVANT: AtomicBool = AtomicBool::new(false);
 static OPTIONS: AtomicU32 = AtomicU32::new(0); // bits : poursuite, sol, discret, collier ; puis taille, écran
 static ORDRE: AtomicU32 = AtomicU32::new(0);
+static MATERIEL: AtomicU64 = AtomicU64::new(0); // l'écran choisi, voir moniteurs::empreinte
 static PRINCIPALE: AtomicIsize = AtomicIsize::new(0);
 
-/// Les images du chat : celles du thème si la tenue est portée et qu'elles existent, sinon le chat d'origine.
-fn fichier(tenue: bool) -> std::path::PathBuf {
-    let d = crate::commun::racine().join("images").join("chat");
-    let tenue_theme = crate::commun::courant().chat.as_str();
-    let livre = d.join(format!("{tenue_theme}.atlas"));
-    // L'animal installé par l'assistant passe avant le costume livré.
-    let costume = crate::assistant::atlas_perso(tenue_theme).filter(|p| p.is_file()).unwrap_or(livre);
-    if tenue && costume.is_file() {
-        costume
+/// L'image montrée, de la plus personnelle à la livrée.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Source {
+    Sien,    // son animal, fait pour ce costume
+    Base,    // son animal de base, sans costume, valable partout
+    Costume, // le costume livré
+    Livre,   // le chat d'origine
+}
+
+/// Son animal passe avant le chat livré. Sans « Tenue du thème », aucun costume.
+fn source(tenue: bool, sien: bool, base: bool, costume: bool) -> Source {
+    if tenue && sien {
+        Source::Sien
+    } else if base {
+        Source::Base
+    } else if tenue && costume {
+        Source::Costume
     } else {
-        d.join("chat.atlas")
+        Source::Livre
     }
+}
+
+fn livre(nom: &str) -> PathBuf {
+    crate::commun::racine().join("images").join("chat").join(format!("{nom}.atlas"))
+}
+
+/// Ce que montre un thème dont le costume est `costume` (un thème importé reprend celui d'un thème livré).
+pub fn source_pour(costume: &str, tenue: bool) -> Source {
+    use crate::assistant::{animal_installe, BASE};
+    source(tenue, animal_installe(costume).is_some(), animal_installe(BASE).is_some(), livre(costume).is_file())
+}
+
+/// Le fichier à montrer, et s'il porte le costume du thème.
+fn fichier(tenue: bool) -> (PathBuf, bool) {
+    let costume = crate::commun::courant().chat.as_str();
+    let s = source_pour(costume, tenue);
+    let chemin = match s {
+        Source::Sien => crate::assistant::animal_installe(costume),
+        Source::Base => crate::assistant::animal_installe(crate::assistant::BASE),
+        Source::Costume => Some(livre(costume)),
+        Source::Livre => None,
+    };
+    (chemin.unwrap_or_else(|| livre("chat")), matches!(s, Source::Sien | Source::Costume))
+}
+
+/// Les images costumées sont à l'écran : le programme peut dessiner ce qui va avec le costume.
+static COSTUME: AtomicBool = AtomicBool::new(false);
+
+fn lire_images(tenue: bool) -> Option<Vec<u8>> {
+    let (chemin, costume) = fichier(tenue);
+    let b = std::fs::read(chemin).ok()?;
+    COSTUME.store(costume, SeqCst);
+    Some(b)
 }
 
 static REVISION: AtomicU32 = AtomicU32::new(0);
@@ -80,11 +123,11 @@ pub fn sursaut() {
 
 /// La capacité spéciale (jetpack) n'existe qu'avec le costume qui la porte.
 fn capacite() -> bool {
-    crate::commun::courant().chat == "steampunk"
+    crate::commun::courant().chat == "steampunk" && COSTUME.load(SeqCst)
 }
 
 pub fn disponible() -> bool {
-    fichier(false).is_file()
+    fichier(false).0.is_file()
 }
 
 /// Applique la configuration : démarre, ajuste ou arrête le chat.
@@ -94,6 +137,7 @@ pub fn regler(c: &Config, principale: HWND) {
         | (c.chat_taille as u32) << 8 | (c.chat_ecran as u32) << 16 | (c.theme as u32) << 24
         | REVISION.load(SeqCst) << 4;
     OPTIONS.store(o, SeqCst);
+    MATERIEL.store(c.chat_materiel, SeqCst);
     ACTIF.store(c.chat, SeqCst);
     if c.chat && disponible() && !VIVANT.swap(true, SeqCst) {
         std::thread::spawn(|| {
@@ -111,7 +155,7 @@ pub fn commande(id: u32, c: &mut Config) -> bool {
         CMD_SOL => c.chat_sol = !c.chat_sol,
         CMD_DISCRET => c.chat_discret = !c.chat_discret,
         CMD_COLLIER => c.chat_collier = !c.chat_collier,
-        CMD_ECRAN => c.chat_ecran = c.chat_ecran % ecrans().len().max(1) + 1,
+        CMD_ECRAN..=CMD_FIN => choisir_ecran(c, (id - CMD_ECRAN) as usize),
         CMD_VENIR..=CMD_DORMIR | CMD_SPECIAL => {
             ORDRE.store(id, SeqCst);
             return false;
@@ -146,7 +190,18 @@ pub unsafe fn menu(c: &Config) -> Option<HMENU> {
         for (i, t) in TAILLES.iter().enumerate() {
             let _ = AppendMenuW(m, coche(c.chat_taille == i), CMD_TAILLE as usize + i, &HSTRING::from(format!("{} {t}{}", tr("Size", "Taille"), tr("%", " %"))));
         }
-        let _ = AppendMenuW(m, MF_STRING, CMD_ECRAN as usize, &HSTRING::from(tr("Next screen", "Écran suivant")));
+        let n = ecrans().len().min(crate::config::MAX_ECRANS);
+        if let (true, Ok(sous)) = (n > 1, CreatePopupMenu()) {
+            let ici = ecran_choisi(c);
+            let _ = AppendMenuW(sous, coche(c.chat_ecran == 0), CMD_ECRAN as usize, &HSTRING::from(tr("Main screen", "Écran principal")));
+            for i in 0..n {
+                let _ = AppendMenuW(sous, coche(ici == Some(i)), CMD_ECRAN as usize + 1 + i, &HSTRING::from(format!("{} {}", tr("Screen", "Écran"), i + 1)));
+            }
+            if c.chat_ecran > 0 && ici.is_none() {
+                let _ = AppendMenuW(sous, MF_STRING | MF_CHECKED | MF_GRAYED, 0, &HSTRING::from(tr("Unplugged screen (it will go back to it)", "Écran débranché (il y reviendra)")));
+            }
+            let _ = AppendMenuW(m, MF_POPUP, sous.0 as usize, &HSTRING::from(tr("Screen", "Écran")));
+        }
     }
     Some(m)
 }
@@ -154,6 +209,32 @@ pub unsafe fn menu(c: &Config) -> Option<HMENU> {
 /// De gauche à droite, comme les numéros des réglages.
 fn ecrans() -> Vec<isize> {
     unsafe { crate::list_monitors() }.into_iter().map(|m| m.0 .0 as isize).collect()
+}
+
+fn nom(ecran: isize) -> String {
+    unsafe { crate::moniteurs::nom_materiel(HMONITOR(ecran as *mut core::ffi::c_void)) }
+}
+
+/// Le rang, de gauche à droite, de l'écran demandé s'il est branché ; None : l'écran principal.
+fn rang_branche(rang: usize, materiel: u64) -> Option<usize> {
+    if rang == 0 {
+        return None;
+    }
+    let ids: Vec<String> = ecrans().into_iter().map(nom).collect();
+    crate::moniteurs::ecran_compagnon(&ids, rang, materiel)
+}
+
+pub fn ecran_choisi(c: &Config) -> Option<usize> {
+    rang_branche(c.chat_ecran, c.chat_materiel)
+}
+
+/// `choix` : 0 pour l'écran principal, sinon le rang de l'écran + 1.
+pub fn choisir_ecran(c: &mut Config, choix: usize) {
+    if choix == 0 {
+        (c.chat_ecran, c.chat_materiel) = (0, 0);
+    } else if let Some(&e) = ecrans().get(choix - 1) {
+        (c.chat_ecran, c.chat_materiel) = (choix, crate::moniteurs::empreinte(&nom(e)));
+    }
 }
 
 struct Fenetre {
@@ -197,7 +278,7 @@ impl Fenetre {
 
     unsafe fn lire_moniteur(&mut self) {
         let choix = ((self.options >> 16) & 0xff) as usize; // le thème occupe l'octet suivant
-        self.moniteur = match choix.checked_sub(1).and_then(|i| ecrans().get(i).copied()) {
+        self.moniteur = match rang_branche(choix, MATERIEL.load(SeqCst)).and_then(|i| ecrans().get(i).copied()) {
             Some(h) => HMONITOR(h as *mut core::ffi::c_void),
             None => MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
         };
@@ -417,6 +498,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             cfg.chat = true;
             (cfg.chat_poursuite, cfg.chat_sol, cfg.chat_discret, cfg.chat_collier) = (c & 1 != 0, c & 2 != 0, c & 4 != 0, c & 8 != 0);
             cfg.chat_taille = ((c >> 8) & 0xff) as usize;
+            (cfg.chat_ecran, cfg.chat_materiel) = (((c >> 16) & 0xff) as usize, MATERIEL.load(SeqCst));
             if let Some(m) = menu(&cfg) {
                 let _ = InsertMenuW(m, 0, MF_BYPOSITION | MF_STRING, CMD_AGENT as usize, &HSTRING::from(crate::langue::tr("Open my AI", "Ouvrir mon IA")));
                 let mut p = POINT::default();
@@ -437,7 +519,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
 }
 
 unsafe fn boucle() {
-    let Ok(mut blob) = std::fs::read(fichier(OPTIONS.load(SeqCst) & 8 != 0)) else { return };
+    let Some(mut blob) = lire_images(OPTIONS.load(SeqCst) & 8 != 0) else { return };
     let Ok(module) = GetModuleHandleW(None) else { return };
     let inst: HINSTANCE = module.into();
     let wc = WNDCLASSW { lpfnWndProc: Some(procedure), hInstance: inst, lpszClassName: crate::nom::CHAT, ..Default::default() };
@@ -481,14 +563,14 @@ unsafe fn boucle() {
                 let change = options != f.options;
                 if change || ms - lent >= 500 {
                     lent = ms;
-                    let ecran_change = (options >> 16) & 0xff != (f.options >> 16) & 0xff;
                     if change && (options & 24 != f.options & 24 || options >> 24 != f.options >> 24) {
-                        if let Ok(b) = std::fs::read(fichier(options & 8 != 0)) {
+                        if let Some(b) = lire_images(options & 8 != 0) {
                             blob = b;
                             echelle = 0.0;
                         }
                     }
                     f.options = options;
+                    let cadre_avant = f.cadre;
                     f.lire_moniteur();
                     f.style();
                     f.chat.poursuit_toujours = options & 1 != 0;
@@ -504,9 +586,12 @@ unsafe fn boucle() {
                             f.nouvelle_image();
                         }
                     }
-                    if ecran_change || f.chat.x == 0.0 {
-                        f.chat.x = (f.zone.right as f32 - 260.0).max(f.zone.left as f32);
-                        f.chat.y = f.entrees().sol;
+                    // Un autre écran (choisi, débranché, rebranché ou déplacé) où il n'est pas : il y prend sa place.
+                    let pieds = POINT { x: f.chat.x as i32, y: f.chat.y as i32 - 1 };
+                    if f.chat.x == 0.0 || (f.cadre != cadre_avant && !PtInRect(&f.cadre, pieds).as_bool()) {
+                        let x = (f.zone.right as f32 - 260.0).max(f.zone.left as f32);
+                        let y = f.entrees().sol;
+                        f.chat.poser_a(x, y);
                     }
                     if sol_nouveau {
                         let e = f.entrees();
@@ -569,4 +654,28 @@ unsafe fn boucle() {
         let _ = DestroyWindow(f.hwnd);
     }
     let _ = CloseHandle(minuteur);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{source, Source::*};
+
+    #[test]
+    fn son_animal_avant_le_chat_livre() {
+        // (tenue, animal du thème, animal de base, costume livré)
+        assert_eq!(source(true, true, true, true), Sien);
+        assert_eq!(source(true, false, true, true), Base);
+        assert_eq!(source(true, false, false, true), Costume);
+        assert_eq!(source(true, false, false, false), Livre);
+        assert_eq!(source(true, true, false, true), Sien);
+    }
+
+    #[test]
+    fn sans_tenue_aucun_costume() {
+        // L'animal de base reste le sien ; un animal fait pour un thème est costumé, il ne s'affiche pas.
+        assert_eq!(source(false, true, true, true), Base);
+        assert_eq!(source(false, false, true, false), Base);
+        assert_eq!(source(false, true, false, true), Livre);
+        assert_eq!(source(false, false, false, true), Livre);
+    }
 }

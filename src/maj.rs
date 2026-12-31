@@ -5,7 +5,8 @@
 //   etat() -> Vue               à relire par une minuterie (une fois par seconde suffit) :
 //                                 message  une phrase prête à afficher, déjà traduite ;
 //                                 occupe   recherche, téléchargement ou redémarrage en cours : griser les boutons ;
-//                                 offre    la version proposée : version, notes (Markdown brut), taille en octets, essai ;
+//                                 offre    la version proposée : version, notes (Markdown brut, les deux langues : voir
+//                                          nouveaute::dans_la_langue), taille en octets, essai ;
 //                                 proposer vrai s'il faut la montrer de soi-même (ni « Plus tard » aujourd'hui, ni ignorée).
 //   verifier_maintenant(essais) bouton « Vérifier maintenant » ; `essais` = config.versions_essai.
 //   mettre_a_jour()             bouton « Mettre à jour » : télécharge, contrôle, puis le programme redémarre de lui-même.
@@ -248,7 +249,7 @@ pub fn active() -> bool {
 /// Pour `--apercu reglages4 … --offre` : une version fictive, en mémoire seulement.
 pub fn exemple() {
     let version = "9.9.9".to_string();
-    let notes = "## Example\n- **Fictitious** version, to check this window.\n- Données d'exemple : rien n'est téléchargé.\n- Third line.\n- Fourth line.\n- Fifth line.\n- Sixth line.\n- Seventh line.\n- Eighth line.".to_string();
+    let notes = "## Example\n- **Fictitious** version, to check this window.\n- Second line.\n- Third line.\n- Fourth line.\n- Fifth line.\n- Sixth line.\n- Seventh line.\n- Eighth line.\n\n## Français\n## Exemple\n- Version **fictive**, pour vérifier cette fenêtre.\n- Données d'exemple : rien n'est téléchargé.\n- Troisième ligne.\n- Quatrième ligne.\n- Cinquième ligne.\n- Sixième ligne.\n- Septième ligne.\n- Huitième ligne.".to_string();
     acces().m.offre = Some(Offre { etiquette: version.clone(), version, notes, taille: 21 << 20, essai: true });
 }
 
@@ -551,7 +552,7 @@ fn choisir(corps: &[u8], essais: bool, ici: &str) -> Option<Option<Offre>> {
         if r["draft"].as_bool() != Some(false) || (essai && !essais) {
             return None;
         }
-        let notes = r["body"].as_str().unwrap_or("").chars().filter(|c| !c.is_control() || *c == '\n').take(4000).collect();
+        let notes = r["body"].as_str().unwrap_or("").chars().filter(|c| !c.is_control() || *c == '\n').take(8000).collect();
         let mut o = Offre { version, notes, taille: 0, essai, etiquette };
         // Sans son zip, une version est encore en cours d'envoi.
         o.taille = r["assets"].as_array()?.iter().find(|a| a["name"].as_str() == Some(&o.zip()))?["size"].as_u64()?;

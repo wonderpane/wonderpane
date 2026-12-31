@@ -40,7 +40,7 @@ fn etat_agenda(l: &str) -> &'static str {
     }
 }
 
-pub(super) unsafe fn construire(m: &Mise, c: &Config, x: i32, mut y: i32, l: i32) -> i32 {
+pub(super) unsafe fn construire(m: &Mise, c: &Config, avance: bool, x: i32, mut y: i32, l: i32) -> i32 {
     let ici = lieu::actuel();
     let (saisie, trouves, etat) = RECHERCHE.lock().map(|r| r.clone()).unwrap_or_default();
     let champ = |id: u8, texte: &str, y: i32, l: i32| m.champ(Champ::Donnees(id), w!("EDIT"), texte, WS_BORDER.0 | ES_AUTOHSCROLL as u32, x, y, l, 24);
@@ -77,6 +77,9 @@ pub(super) unsafe fn construire(m: &Mise, c: &Config, x: i32, mut y: i32, l: i32
     let e = m.etiquette(etat_agenda(&ici.agenda), x, y, l);
     lire(|x| x.valeurs.push((Champ::Donnees(AGENDA), e.0 as isize)));
     y += 34;
+    if !avance {
+        return y;
+    }
 
     let o = perso::obsidian();
     m.intertitre("Obsidian", x, y, l);

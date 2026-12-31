@@ -414,8 +414,10 @@ unsafe fn commande(f: HWND, id: usize, code: u32, enfant: HWND) {
             if let Some(&p) = config::choix_pages().get(v) {
                 let mut c = crate::config();
                 (c.ecrans[id - PAGE].page, c.ecrans[id - PAGE].alternance) = (p, 0);
-                // Les scènes horaires reprennent ce choix, sinon elles le déferaient.
-                crate::scenes::initialiser(&mut c);
+                // Les scènes horaires reprennent ce choix, sinon elles le déferaient. Leurs heures et leur luminosité restent.
+                for s in &mut c.scenes {
+                    (s.pages[id - PAGE], s.alternance[id - PAGE]) = (p, 0);
+                }
                 c.scene_appliquee = 3;
                 crate::appliquer(c);
                 let _ = InvalidateRect(Some(f), None, true);

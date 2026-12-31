@@ -92,6 +92,7 @@ pub struct Config {
     pub chat_collier: bool,
     pub chat_taille: usize,
     pub chat_ecran: usize, // 0 = écran principal, sinon numéro d'écran
+    pub chat_materiel: u64, // l'écran choisi, par son matériel (moniteurs::empreinte) ; 0 : on s'en tient au numéro
     pub fenetre: [i32; 4], // x, y, largeur, hauteur (0 = jamais ouverte)
     pub effets: bool,
     pub effets_intensite: usize,
@@ -118,6 +119,8 @@ pub struct Config {
     pub langue: u8, // 0 = celle de Windows, 1 = anglais, 2 = français (voir langue.rs)
     pub temperature: u8, // 0 = selon le pays, 1 = °C, 2 = °F (voir unites.rs)
     pub autre_fond_vu: bool, // un autre fond animé tourne aussi, et on a choisi de garder celui-ci (voir materiel.rs)
+    /// « Tous les réglages » : la fenêtre montre tout (d'origine), sinon l'essentiel.
+    pub avance: bool,
 }
 
 impl Config {
@@ -137,6 +140,7 @@ impl Config {
         chat_collier: true,
         chat_taille: 1,
         chat_ecran: 0,
+        chat_materiel: 0,
         fenetre: [0; 4],
         effets: true,
         effets_intensite: 1,
@@ -160,6 +164,7 @@ impl Config {
         langue: 0,
         temperature: 0,
         autre_fond_vu: false,
+        avance: true,
     };
 }
 
@@ -409,6 +414,7 @@ pub fn lire(txt: &str) -> Config {
             "langue" => c.langue = (n as u8).min(2),
             "temperature" => c.temperature = (n as u8).min(2),
             "autre_fond_vu" => c.autre_fond_vu = n != 0,
+            "avance" => c.avance = n != 0,
             "musique_ecran" => c.musique_ecran = (n as usize).min(MAX_ECRANS - 1),
             "chat" => c.chat = n != 0,
             "chat_poursuite" => c.chat_poursuite = n != 0,
@@ -417,6 +423,7 @@ pub fn lire(txt: &str) -> Config {
             "chat_collier" => c.chat_collier = n != 0,
             "chat_taille" => c.chat_taille = (n as usize).min(3),
             "chat_ecran" => c.chat_ecran = (n as usize).min(MAX_ECRANS),
+            "chat_materiel" => c.chat_materiel = n,
             "fenetre" => {
                 for (d, s) in c.fenetre.iter_mut().zip(v.split(',')) {
                     *d = s.trim().parse().unwrap_or(0);
@@ -441,7 +448,7 @@ pub fn ecrire(c: &Config) -> String {
     let b = u8::from;
     let f = c.fenetre;
     let mut s = format!(
-        "version=2\ntheme={}\nluminosite={}\nfluidite_max={}\npause_auto={}\ndevant={}\nmasque={}\nchat={}\nchat_poursuite={}\nchat_sol={}\nchat_discret={}\nchat_collier={}\nchat_taille={}\nchat_ecran={}\nfenetre={},{},{},{}\n",
+        "version=2\ntheme={}\nluminosite={}\nfluidite_max={}\npause_auto={}\ndevant={}\nmasque={}\nchat={}\nchat_poursuite={}\nchat_sol={}\nchat_discret={}\nchat_collier={}\nchat_taille={}\nchat_ecran={}\nchat_materiel={}\nfenetre={},{},{},{}\n",
         c.theme,
         c.luminosite,
         c.fluidite_max,
@@ -455,6 +462,7 @@ pub fn ecrire(c: &Config) -> String {
         b(c.chat_collier),
         c.chat_taille,
         c.chat_ecran,
+        c.chat_materiel,
         f[0],
         f[1],
         f[2],
@@ -466,6 +474,7 @@ pub fn ecrire(c: &Config) -> String {
     ));
     s.push_str(&format!("temperature={}\nautre_fond_vu={}\nversions_essai={}\n", c.temperature, b(c.autre_fond_vu), b(c.versions_essai)));
     s.push_str(&format!("theme_dossier={}\n", crate::themes::theme(c.theme).id));
+    s.push_str(&format!("avance={}\n", b(c.avance)));
     fn liste<T: ToString>(v: &[T]) -> String {
         v.iter().map(T::to_string).collect::<Vec<_>>().join(",")
     }
@@ -648,5 +657,17 @@ mod tests {
         assert_eq!(c.ecrans[2].cerveau.elems, 1005);
         assert!(c.ecrans[2].cerveau.panorama);
         assert!(lire(&ecrire(&c)) == c);
+    }
+
+    #[test]
+    fn tous_les_reglages_sauf_si_on_les_decoche() {
+        // Les tests n'ont pas de dossier : aucun fichier.
+        let (neuf, existait) = charger();
+        assert!(!existait && neuf.avance);
+        assert!(lire("version=2\nluminosite=1\n").avance && lire("style=1\n").avance);
+        for avance in [false, true] {
+            let c = Config { avance, ..neuf };
+            assert!(lire(&ecrire(&c)) == c);
+        }
     }
 }

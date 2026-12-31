@@ -1,5 +1,5 @@
 // Rubrique « Mon compagnon » de la fenêtre de réglages : messages d'autres programmes et IA au choix.
-// L'assistant de l'animal (copier-coller) reste construit par fenetre.rs, sous le second bouton.
+// L'assistant de l'animal (copier-coller) reste construit par fenetre.rs, sous le troisième bouton.
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -9,7 +9,8 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::{h, lire, Champ, Mise};
-use crate::config::Config;
+use crate::accueil::nom_page;
+use crate::config::{Config, MAX_ECRANS};
 use crate::ia::{self, Reglage};
 use crate::langue::tr;
 
@@ -58,7 +59,24 @@ const EM_SETPASSWORDCHAR: u32 = 0xCC;
 /// Construit la rubrique à partir de `y` ; rend le bas, et s'il faut enchaîner avec l'assistant de l'animal.
 pub(super) unsafe fn construire(m: &Mise, c: &Config, x: i32, mut y: i32, l: i32) -> (i32, bool) {
     if crate::chat::disponible() {
-        m.case(Champ::Chat, tr("Show the companion", "Afficher le compagnon"), c.chat, x, y, l);
+        let ecrans = crate::accueil::ecrans();
+        let plusieurs = ecrans.len() > 1;
+        m.case(Champ::Chat, tr("Show the companion", "Afficher le compagnon"), c.chat, x, y, if plusieurs { 230 } else { l });
+        if plusieurs {
+            // Les numéros sont ceux du plan des écrans.
+            let mut noms = vec![tr("Main screen", "Écran principal").to_string()];
+            for (i, r) in ecrans.iter().take(MAX_ECRANS).enumerate() {
+                noms.push(format!("{} · {} · {}×{}", i + 1, nom_page(c.ecrans[i].page), r.right - r.left, r.bottom - r.top));
+            }
+            let mut sel = crate::chat::ecran_choisi(c).map_or(0, |i| i + 1);
+            if sel == 0 && c.chat_ecran > 0 {
+                sel = noms.len();
+                noms.push(tr("Unplugged screen (it will go back to it)", "Écran débranché (il y reviendra)").into());
+            }
+            let noms: Vec<&str> = noms.iter().map(String::as_str).collect();
+            m.etiquette(tr("Screen", "Écran"), x + 240, y + 2, 56);
+            m.liste(Champ::ChatEcran, &noms, sel, x + 300, y + 2, (l - 300).min(280));
+        }
         y += 30;
     }
     let animal = ANIMAL.load(Ordering::Relaxed);

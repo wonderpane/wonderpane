@@ -59,18 +59,15 @@ fn modeste(coeurs: usize, memoire: u64, carte: bool) -> bool {
     coeurs <= 2 || (1..=4096).contains(&memoire) || !carte
 }
 
-/// Premier lancement sur un PC modeste : 10 images par seconde au plus, ni effets météo ni fondus. Tout se rallume dans les réglages.
+/// Premier lancement sur un PC modeste : l'ambiance « Calme ». Une autre se choisit dans les réglages.
 pub unsafe fn alleger(c: &mut Config) {
     if modeste(coeurs(), memoire(), carte_utilisable()) {
-        crate::dbg("PC modeste : mode léger");
-        appliquer_leger(c);
+        crate::dbg("PC modeste : ambiance calme");
+        crate::ambiance::appliquer(c, crate::ambiance::CALME);
     }
 }
 
-pub fn appliquer_leger(c: &mut Config) {
-    (c.fluidite_max, c.effets, c.transitions) = (0, false, false);
-}
-
+/// 10 images par seconde au plus, ni effets météo ni fondus : Calme, ou le mode léger de la 0.7.
 pub fn est_leger(c: &Config) -> bool {
     c.fluidite_max == 0 && !c.effets && !c.transitions
 }
@@ -120,7 +117,7 @@ mod tests {
         assert!(!modeste(4, 8000, true) && !modeste(4, 0, true));
         let mut c = Config::DEFAULT;
         assert!(!est_leger(&c));
-        appliquer_leger(&mut c);
+        crate::ambiance::appliquer(&mut c, crate::ambiance::CALME);
         assert!(est_leger(&c) && est_leger(&crate::config::lire(&crate::config::ecrire(&c))));
     }
 

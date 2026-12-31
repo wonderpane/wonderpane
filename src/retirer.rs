@@ -17,9 +17,9 @@ pub const TEMOIN: &str = "demarrage.txt";
 
 /// Ce que le programme écrit dans son dossier. Le reste (fichiers ajoutés à la main) n'est pas touché.
 const FICHIERS: &[&str] = &[
-    "reglages.ini", "reglages.ini.v1", "moniteurs.ini", "ia.ini", "agent.ini", "lieu.toml", "obsidian.toml", "nouveaute.txt", "maj.json", "maj.tmp", "iss.tle", "debug.txt",
+    "reglages.ini", "reglages.ini.v1", "moniteurs.ini", "ia.ini", "agent.ini", "lieu.toml", "obsidian.toml", "nouveaute.txt", crate::nouveaute::VUE, "maj.json", "maj.tmp", "iss.tle", "debug.txt",
     "images.csv", "redemarrage.txt", TEMOIN, "agent-example.txt", "exemple-agent.txt", "messages", "assistant", "chat", "themes",
-    "reglages.ini.avant-maj", "moniteurs.ini.avant-maj", "reglages.tmp", "ia.tmp", "agent.tmp", "lieu.tmp", "obsidian.tmp", "moniteurs.tmp",
+    "reglages.ini.avant-maj", "moniteurs.ini.avant-maj", "reglages.tmp", "ia.tmp", "agent.tmp", "lieu.tmp", "obsidian.tmp", "moniteurs.tmp", "version-vue.tmp",
 ];
 
 /// Une clé de ce programme, et de ce profil seulement (voir `ia::cible`).

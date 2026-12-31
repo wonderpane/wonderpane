@@ -49,8 +49,8 @@ Un fond d'écran animé pour Windows 10 ou 11 (64 bits). Merci de l'essayer !
     https://github.com/wonderpane/wonderpane/releases/latest
 
 7. DONNER TON AVIS
-  - Réglages, « Système », bouton « Donner mon avis » : ouvre une page GitHub
-    dans ton navigateur (il faut un compte). Sinon, réponds-moi directement.
+  - Réglages, « Système », bouton « Donner mon avis » : ouvre une page
+    GitHub dans ton navigateur (il faut un compte). Sinon, réponds-moi directement.
   - Rien n'est joint : colle le diagnostic toi-même si tu veux.
 
 CINQ QUESTIONS (quelques mots suffisent)

@@ -43,6 +43,25 @@ pub unsafe fn nom_materiel(m: HMONITOR) -> String {
     extraire(&String::from_utf16_lossy(&d.DeviceID[..n]))
 }
 
+/// Empreinte du nom matériel (FNV-1a, la même d'une version à l'autre), rangée dans les réglages ; 0 : nom inconnu.
+pub fn empreinte(id: &str) -> u64 {
+    if id.is_empty() {
+        return 0;
+    }
+    id.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+}
+
+/// L'écran du compagnon parmi ceux qui sont branchés (`ids`, de gauche à droite) : par son matériel, sinon par son
+/// rang (`rang` : comme `chat_ecran`). None : l'écran principal, faute de choix ou parce que le sien est débranché.
+pub fn ecran_compagnon(ids: &[String], rang: usize, materiel: u64) -> Option<usize> {
+    let i = rang.checked_sub(1)?;
+    if materiel == 0 {
+        return (i < ids.len()).then_some(i);
+    }
+    let le_sien = |id: &String| empreinte(id) == materiel;
+    if ids.get(i).is_some_and(le_sien) { Some(i) } else { ids.iter().position(le_sien) }
+}
+
 /// Ce que la barre des tâches (ou une autre barre fixe) couvre : gauche, haut, droite, bas, en pixels.
 /// Une barre masquée automatiquement ne réserve rien.
 pub unsafe fn marges(m: HMONITOR) -> [f32; 4] {
@@ -131,10 +150,15 @@ fn bloc(c: &Config, i: usize) -> String {
 
 /// Remet les réglages en face des écrans. Vrai si quelque chose a changé.
 fn accorder(c: &mut Config, ids: &[String], mem: &Memoire) -> bool {
-    if mem.ordre.is_empty() || mem.ordre == ids {
-        return false;
-    }
     let avant = *c;
+    // Des réglages d'avant : l'écran du compagnon n'était qu'un numéro, dans l'ordre d'alors.
+    if c.chat_ecran > 0 && c.chat_materiel == 0 {
+        let alors = if mem.ordre.is_empty() { ids } else { &mem.ordre[..] };
+        c.chat_materiel = alors.get(c.chat_ecran - 1).map_or(0, |id| empreinte(id));
+    }
+    if mem.ordre.is_empty() || mem.ordre == ids {
+        return *c != avant;
+    }
     let n = ids.len().min(MAX_ECRANS);
     let de = associer(&mem.ordre, ids);
     let absents: Vec<&(String, String)> = mem.ecrans.iter().filter(|e| !mem.ordre.contains(&e.0)).collect();
@@ -167,6 +191,17 @@ fn accorder(c: &mut Config, ids: &[String], mem: &Memoire) -> bool {
     c.musique_ecran = suivre(c.musique_ecran);
     if c.chat_ecran > 0 {
         c.chat_ecran = suivre(c.chat_ecran - 1) + 1;
+        // Le compagnon, lui, suit son écran par son matériel : débranché, le choix reste ; rebranché, il y retourne.
+        if !ids.iter().any(|id| empreinte(id) == c.chat_materiel) {
+            // Une station d'accueil renomme la prise : l'écran est reconnu comme pour ses pages.
+            let jadis = |i: usize| de[i].map(|j| &mem.ordre[j]).or_else(|| retenus[i].map(|k| &absents[k].0));
+            if let Some(i) = (0..n).find(|&i| jadis(i).is_some_and(|id| empreinte(id) == c.chat_materiel)) {
+                c.chat_materiel = empreinte(&ids[i]);
+            }
+        }
+        if let Some(i) = ids.iter().position(|id| empreinte(id) == c.chat_materiel) {
+            c.chat_ecran = i + 1;
+        }
     }
     // Tout éteint après un débranchement : le programme semblerait en panne.
     if c.ecrans[..n].iter().all(|e| e.page == AUCUNE) && avant.ecrans[..mem.ordre.len().min(MAX_ECRANS)].iter().any(|e| e.page != AUCUNE) {
@@ -297,6 +332,79 @@ mod tests {
         let (mut c, mut m) = depart(&noms, &pages);
         assert_eq!(brancher(&mut c, &mut m, &["H#1"]), [HORLOGE]);
         assert_eq!(brancher(&mut c, &mut m, &noms)[..7], pages[..7]);
+    }
+
+    /// L'écran choisi pour le compagnon : le nom de celui où il irait, None pour le principal.
+    fn ou<'a>(c: &Config, noms: &[&'a str]) -> Option<&'a str> {
+        ecran_compagnon(&ids(noms), c.chat_ecran, c.chat_materiel).map(|i| noms[i])
+    }
+
+    /// Ce que fait le choix dans les réglages.
+    fn choisir(c: &mut Config, noms: &[&str], rang: usize) {
+        (c.chat_ecran, c.chat_materiel) = (rang, empreinte(noms[rang - 1]));
+    }
+
+    #[test]
+    fn compagnon_debranche_rebranche_et_redemarre() {
+        let trois = ["A#1", "B#1", "C#1"];
+        let (mut c, mut m) = depart(&trois, &[CIEL, HORLOGE, PERFS]);
+        choisir(&mut c, &trois, 2);
+        assert_eq!(ou(&c, &trois), Some("B#1"));
+        // Débranché : l'écran principal, et le choix reste.
+        brancher(&mut c, &mut m, &["A#1", "C#1"]);
+        assert_eq!(ou(&c, &["A#1", "C#1"]), None);
+        // Le programme redémarre toujours débranché : les réglages sont relus du disque.
+        c = config::lire(&config::ecrire(&c));
+        brancher(&mut c, &mut m, &["A#1", "C#1"]);
+        brancher(&mut c, &mut m, &["C#1"]);
+        assert_eq!(ou(&c, &["C#1"]), None);
+        // Rebranché : il y retourne, même si l'ordre a changé.
+        brancher(&mut c, &mut m, &["C#1", "A#1", "B#1"]);
+        assert_eq!((ou(&c, &["C#1", "A#1", "B#1"]), c.chat_ecran), (Some("B#1"), 3));
+        brancher(&mut c, &mut m, &["B#1", "C#1", "A#1"]);
+        assert_eq!((ou(&c, &["B#1", "C#1", "A#1"]), c.chat_ecran), (Some("B#1"), 1));
+    }
+
+    #[test]
+    fn compagnon_station_d_accueil_et_jumeaux() {
+        let station = ["DEL#1", "LG#1", "LAP#1"];
+        let (mut c, mut m) = depart(&station, &[CIEL, PERFS, HORLOGE]);
+        choisir(&mut c, &station, 2);
+        brancher(&mut c, &mut m, &["LAP#1"]);
+        assert_eq!(ou(&c, &["LAP#1"]), None);
+        // La prise change de nom au retour : reconnu par son modèle, comme pour ses pages.
+        brancher(&mut c, &mut m, &["DEL#7", "LG#8", "LAP#1"]);
+        assert_eq!(ou(&c, &["DEL#7", "LG#8", "LAP#1"]), Some("LG#8"));
+        // Deux jumeaux : celui qui reste ne prend pas la place de l'autre.
+        let (mut c, mut m) = depart(&["J#1", "J#2"], &[CIEL, PERFS]);
+        choisir(&mut c, &["J#1", "J#2"], 2);
+        brancher(&mut c, &mut m, &["J#1"]);
+        assert_eq!(ou(&c, &["J#1"]), None);
+        brancher(&mut c, &mut m, &["J#1", "J#2"]);
+        assert_eq!(ou(&c, &["J#1", "J#2"]), Some("J#2"));
+    }
+
+    #[test]
+    fn compagnon_reglages_d_une_version_d_avant() {
+        // Un fichier sans `chat_materiel` : le numéro est rattaché à l'écran qu'il désignait.
+        let ancien = config::lire("version=2\nchat_ecran=2\n");
+        assert_eq!((ancien.chat_ecran, ancien.chat_materiel), (2, 0));
+        let (mut c, mut m) = depart(&["A#1", "B#1"], &[CIEL, PERFS]);
+        c.chat_ecran = 2;
+        brancher(&mut c, &mut m, &["A#1", "B#1"]);
+        assert_eq!(c.chat_materiel, empreinte("B#1"));
+        // Même si le premier démarrage de la nouvelle version se fait sans cet écran.
+        let (mut c, mut m) = depart(&["A#1", "B#1"], &[CIEL, PERFS]);
+        c.chat_ecran = 2;
+        brancher(&mut c, &mut m, &["A#1"]);
+        assert_eq!((c.chat_materiel, ou(&c, &["A#1"])), (empreinte("B#1"), None));
+        brancher(&mut c, &mut m, &["B#1", "A#1"]);
+        assert_eq!(ou(&c, &["B#1", "A#1"]), Some("B#1"));
+        // « Écran principal » reste « Écran principal ».
+        let (mut c, mut m) = depart(&["A#1", "B#1"], &[CIEL, PERFS]);
+        brancher(&mut c, &mut m, &["B#1", "A#1"]);
+        assert_eq!((c.chat_ecran, c.chat_materiel), (0, 0));
+        assert_eq!(config::lire(&config::ecrire(&Config { chat_ecran: 3, chat_materiel: u64::MAX, ..c })).chat_materiel, u64::MAX);
     }
 
     #[test]

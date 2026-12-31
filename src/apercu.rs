@@ -35,7 +35,9 @@ pub unsafe fn lancer(args: &[String]) -> Result<()> {
         return crate::accueil::capturer(std::path::Path::new(fichier)).ok_or_else(|| Error::from_hresult(E_FAIL));
     }
     // Une rubrique des réglages : `--apercu reglages0 <thème> <l> <h> <png> [--ppp 144] [--defile 300]`.
-    if let Some(n) = page.strip_prefix("reglages").and_then(|n| n.parse::<u8>().ok()).filter(|&n| n < 5) {
+    // `reglages0simple` : sans « Tous les réglages ».
+    let rubrique = page.strip_prefix("reglages").map(|n| (n.trim_end_matches("simple"), n.ends_with("simple")));
+    if let Some((n, simple)) = rubrique.and_then(|(n, s)| Some((n.parse::<u8>().ok()?, s))).filter(|r| r.0 < 5) {
         if config::profil().is_none() {
             config::sans_dossier();
         }
@@ -47,7 +49,11 @@ pub unsafe fn lancer(args: &[String]) -> Result<()> {
         if args.iter().any(|a| a == "--offre") {
             crate::maj::exemple();
         }
-        return crate::fenetre::capturer(n, l, h, nombre("--ppp") as u32, nombre("--defile"), std::path::Path::new(fichier)).ok_or_else(|| Error::from_hresult(E_FAIL));
+        // `--animal` : « Mon compagnon » ouvert sur « Mon animal ».
+        if args.iter().any(|a| a == "--animal") {
+            crate::fenetre::voir_animal();
+        }
+        return crate::fenetre::capturer(n, !simple, l, h, nombre("--ppp") as u32, nombre("--defile"), std::path::Path::new(fichier)).ok_or_else(|| Error::from_hresult(E_FAIL));
     }
     let page = (AUCUNE + 1..PAGES.len() as u8)
         .find(|&p| config::existe(p) && PAGES[p as usize].eq_ignore_ascii_case(page))

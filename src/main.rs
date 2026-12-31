@@ -10,6 +10,7 @@ mod actions;
 mod accueil;
 mod agenda;
 mod agent;
+mod ambiance;
 mod apercu;
 #[cfg(feature = "perso")]
 mod bourse;
@@ -1321,7 +1322,11 @@ unsafe fn relayout(sel: i32) {
         }
         // Un écran remplacé par un autre, ou des places échangées : chaque écran garde ses pages.
         let poignees: Vec<HMONITOR> = mons.iter().map(|m| m.0).collect();
+        let avant = app.cfg;
         let change = sel == 0 && moniteurs::retrouver(&mut app.cfg, &poignees, true);
+        if change {
+            ambiance::etendre(&avant, &mut app.cfg, poignees.len());
+        }
         for (s, (mon, rc)) in app.screens.iter_mut().zip(mons) {
             s.mon = mon;
             s.marges = moniteurs::marges(mon);
@@ -1394,9 +1399,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             verifier_ecrans(SEL.load(Ordering::Relaxed));
             let c = config();
             maj::tic(c.avis_version, c.versions_essai);
-            // Une nouvelle version ne se montre ni en jeu, ni en plein écran, ni session verrouillée.
-            if c.avis_version && !busy() && !avec(|a| a.locked).unwrap_or(true) && accueil::poignee().is_none() && fenetre::poignee().is_none() {
-                message::annoncer_maj(hwnd);
+            // Une annonce ne se montre ni en jeu, ni en plein écran, ni session verrouillée, ni par-dessus une fenêtre.
+            if !busy() && !avec(|a| a.locked).unwrap_or(true) && accueil::poignee().is_none() && fenetre::poignee().is_none() {
+                // Ce qui vient d'être installé d'abord ; « version disponible » attendra son tour.
+                if nouveaute::a_dire() {
+                    // Après une mise à jour intégrée : pas avant que le relais ait vu cette version démarrer.
+                    if !maj::en_attente() {
+                        message::annoncer_nouveautes(hwnd);
+                    }
+                } else if c.avis_version {
+                    message::annoncer_maj(hwnd);
+                }
             }
             tray_survol(hwnd);
             LRESULT(0)
@@ -1441,7 +1454,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             match (lp.0 as u32) & 0xFFFF {
                 WM_LBUTTONUP => fenetre::ouvrir(),
                 WM_RBUTTONUP => show_menu(hwnd),
-                NIN_BALLOONUSERCLICK if message::bulle_finie() => fenetre::voir_maj(),
+                NIN_BALLOONUSERCLICK => match message::bulle_finie() {
+                    message::Clic::Maj => fenetre::voir_maj(),
+                    message::Clic::Notes => fenetre::voir_notes(),
+                    message::Clic::Rien => {}
+                },
                 NIN_BALLOONTIMEOUT => {
                     message::bulle_finie();
                 }
@@ -1620,13 +1637,17 @@ unsafe fn run() -> Result<()> {
         materiel::alleger(&mut cfg);
     }
     if sel == 0 {
-        moniteurs::retrouver(&mut cfg, &chosen_monitors(0).iter().map(|m| m.0).collect::<Vec<_>>(), existed);
+        let (avant, poignees) = (cfg, chosen_monitors(0).iter().map(|m| m.0).collect::<Vec<_>>());
+        if moniteurs::retrouver(&mut cfg, &poignees, existed) {
+            ambiance::etendre(&avant, &mut cfg, poignees.len());
+        }
     }
     commun::choisir_theme(cfg.theme);
     if !existed {
         autostart_set(true);
     }
     config::enregistrer(&cfg);
+    nouveaute::demarrer(existed);
     let t_gen = Instant::now();
     let vault = arg("--coffre").unwrap_or_else(coffre);
     if !essai_maj && args.iter().any(|a| a == "--demarrage" || a == "--attendre") {
@@ -1710,6 +1731,7 @@ unsafe fn run() -> Result<()> {
         if question::filtrer(&msg) {
             continue;
         }
+        fenetre::detourner_molette(&mut msg);
         if [fenetre::poignee(), accueil::poignee()].into_iter().flatten().any(|f| IsDialogMessageW(f, &msg).as_bool()) {
             if msg.message == WM_KEYDOWN {
                 fenetre::suivre_focus();

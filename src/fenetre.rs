@@ -53,6 +53,9 @@ fn ppp(f: HWND) -> u32 {
 #[derive(Clone, Copy, PartialEq)]
 enum Champ {
     Onglet(u8),
+    Avance,
+    VoirAvance,
+    Ambiance(usize),
     Devant,
     EcranChoisi,
     Page(u8),
@@ -61,6 +64,7 @@ enum Champ {
     AlterneDuree,
     Masque,
     Chat,
+    ChatEcran,
     Style,
     Theme(usize),
     ThemeImporter,
@@ -70,6 +74,7 @@ enum Champ {
     AtelierOption(u8),
     MusiqueAuto,
     AssistantPhoto,
+    AssistantSansPhoto,
     AssistantTheme,
     AssistantPreparer,
     AssistantDossier,
@@ -78,6 +83,7 @@ enum Champ {
     AssistantDecouper,
     AssistantInstaller,
     AssistantRetirer,
+    AssistantPartout,
     MusiqueEcran,
     ThemeHasard,
     Effets,
@@ -105,8 +111,6 @@ enum Champ {
     Panorama,
     JourNuit,
     Curseur,
-    Fins,
-    Auto,
     Noeuds,
     Liens,
     Impulsions,
@@ -135,7 +139,6 @@ enum Champ {
     Donnees(u8),
     Langue,
     Temperature,
-    Leger,
     Diagnostic,
     Avis,
     ToutRetirer,
@@ -144,6 +147,9 @@ enum Champ {
     VersionsEssai,
     VerifierVersion,
     Notes,
+    /// Les notes de toutes les versions : le bouton, et la zone de texte qu'il ouvre.
+    Journal,
+    JournalTexte,
     MettreAJour,
     PlusTard,
     Ignorer,
@@ -153,17 +159,20 @@ enum Champ {
 struct Etat {
     hwnd: isize,
     onglet: u8,
-    assistant_theme: Option<usize>,
+    assistant_theme: Option<usize>, // None : tous les thèmes
     assistant: isize, // ligne d'état de l'assistant
+    assistant_vu: Option<crate::assistant::Avancement>,
     ecran: usize,
-    fins: bool,
-    auto: bool,
+    /// Simple ou avancé imposé par `--apercu`, sinon celui des réglages.
+    avance: Option<bool>,
     defile: i32, // pixels
     police: isize,
     titre: isize,
     champs: Vec<(Champ, isize)>,
     valeurs: Vec<(Champ, isize)>, // étiquettes à côté des curseurs
     conso: isize,
+    /// Les notes de toutes les versions sont ouvertes.
+    journal: bool,
     /// Mise à jour : sa phrase, ce qui est montré, et le haut de sa section (pixels).
     maj_texte: isize,
     maj_vue: Option<crate::maj::Vue>,
@@ -186,6 +195,23 @@ fn h(v: isize) -> HWND {
 pub fn poignee() -> Option<HWND> {
     let v = ETAT.with(|e| e.try_borrow().map(|e| e.hwnd).unwrap_or(0));
     (v != 0).then(|| h(v))
+}
+
+/// La molette fait défiler la fenêtre. Sans cela, une liste fermée ou un curseur sous la souris change de valeur au
+/// passage : la luminosité tombait à 40 % en faisant défiler Apparence.
+pub unsafe fn detourner_molette(msg: &mut MSG) {
+    if msg.message != WM_MOUSEWHEEL {
+        return;
+    }
+    let Some(f) = poignee().filter(|&f| GetParent(msg.hwnd).is_ok_and(|p| p == f)) else { return };
+    let mut classe = [0u16; 32];
+    let n = GetClassNameW(msg.hwnd, &mut classe).max(0) as usize;
+    let ouverte = || SendMessageW(msg.hwnd, CB_GETDROPPEDSTATE, None, None).0 != 0;
+    match String::from_utf16_lossy(&classe[..n]).to_ascii_lowercase().as_str() {
+        "combobox" if !ouverte() => msg.hwnd = f,
+        "msctls_trackbar32" => msg.hwnd = f,
+        _ => {}
+    }
 }
 
 fn lire<T>(f: impl FnOnce(&mut Etat) -> T) -> T {
@@ -215,7 +241,18 @@ unsafe fn preparer_fenetre() -> Option<HWND> {
 
 /// La section de la mise à jour : clic sur la notification de l'icône, ou ligne de son menu.
 pub fn voir_maj() {
-    lire(|e| (e.onglet, e.defile) = (4, 0));
+    voir_version(false);
+}
+
+/// Les notes de version : clic sur la notification qui suit une mise à jour.
+pub fn voir_notes() {
+    crate::nouveaute::dites();
+    voir_version(true);
+}
+
+/// Système, à la hauteur du numéro de version.
+fn voir_version(journal: bool) {
+    lire(|e| (e.onglet, e.defile, e.journal) = (4, 0, journal));
     unsafe {
         let f = if let Some(f) = poignee() {
             let _ = ShowWindow(f, SW_RESTORE);
@@ -312,9 +349,9 @@ unsafe fn creer(capture: Option<(i32, i32)>) -> Option<HWND> {
 }
 
 /// Pour `--apercu reglages0` à `reglages4` : une rubrique, hors de l'écran, dans un PNG.
-pub unsafe fn capturer(onglet: u8, l: i32, ht: i32, points: u32, defile: i32, fichier: &std::path::Path) -> Option<()> {
+pub unsafe fn capturer(onglet: u8, avance: bool, l: i32, ht: i32, points: u32, defile: i32, fichier: &std::path::Path) -> Option<()> {
     PPP.store(points, Ordering::Relaxed);
-    lire(|e| (e.onglet, e.auto, e.fins) = (onglet, true, true));
+    lire(|e| (e.onglet, e.avance) = (onglet, Some(avance)));
     let f = creer(Some((l, ht)))?;
     let _ = ShowWindow(f, SW_SHOWNOACTIVATE);
     // Les vignettes arrivent d'un autre fil.
@@ -680,7 +717,7 @@ fn fluidites() -> [&'static str; 4] {
 
 /// Le mélangeur de styles du Cerveau et ses dix éléments : version `perso`. Ailleurs, le thème décide.
 #[cfg(feature = "perso")]
-unsafe fn construire_melangeur(m: &Mise, v: &Cfg, fins: bool, x: i32, mut y: i32, l: i32) -> i32 {
+unsafe fn construire_melangeur(m: &Mise, v: &Cfg, x: i32, mut y: i32, l: i32) -> i32 {
     let moitie = l / 2;
     m.etiquette("Style", x, y, 90);
     let styles = choix(
@@ -699,11 +736,8 @@ unsafe fn construire_melangeur(m: &Mise, v: &Cfg, fins: bool, x: i32, mut y: i32
     m.case(Champ::JourNuit, tr("Day / night cycle", "Cycle jour / nuit"), v.auto_daynight, x + tiers, y, tiers - 8);
     m.case(Champ::Curseur, tr("React to the pointer", "Réaction au curseur"), v.cursor_react, x + 2 * tiers, y, tiers);
     y += 36;
-    m.bouton(Champ::Fins, &format!("{} {}", if fins { "▾" } else { "▸" }, tr("Fine tuning", "Réglages fins")), x, y, 150);
-    y += 40;
-    if !fins {
-        return y;
-    }
+    m.intertitre(tr("Fine tuning", "Réglages fins"), x, y, l);
+    y += 28;
     let melange = choix(
         ["Automatic (follows the style)", "Celestial astrolabe", "Cortex & synapses", "Bokeh & dew", "Topographic", "Ink & gold leaf", "Clockwork"],
         cerveau::MIX_LABELS,
@@ -750,7 +784,7 @@ unsafe fn construire_melangeur(m: &Mise, v: &Cfg, fins: bool, x: i32, mut y: i32
 }
 
 /// Les options propres à la page de l'écran choisi.
-unsafe fn construire_page(m: &Mise, c: &Config, e: &Ecran, fins: bool, x: i32, mut y: i32, l: i32) -> i32 {
+unsafe fn construire_page(m: &Mise, c: &Config, e: &Ecran, x: i32, mut y: i32, l: i32) -> i32 {
     match e.page {
         AUCUNE => {}
         CERVEAU => {
@@ -759,9 +793,9 @@ unsafe fn construire_page(m: &Mise, c: &Config, e: &Ecran, fins: bool, x: i32, m
             y += 40;
             #[cfg(feature = "perso")]
             {
-                y = construire_melangeur(m, &e.cerveau, fins, x, y, l);
+                y = construire_melangeur(m, &e.cerveau, x, y, l);
             }
-            let _ = (fins, c);
+            let _ = c;
         }
         #[cfg(feature = "perso")]
         SUIVI => {
@@ -861,6 +895,8 @@ unsafe fn construire_page(m: &Mise, c: &Config, e: &Ecran, fins: bool, x: i32, m
 
 /// Ce qui change les pages tout seul : musique, heure, et pannes dans la version `perso`.
 unsafe fn construire_automatismes(m: &Mise, c: &Config, nombre: usize, x: i32, mut y: i32, l: i32) -> i32 {
+    m.intertitre(tr("Change pages automatically", "Changer de page automatiquement"), x, y, l);
+    y += 28;
     let numeros: Vec<String> = (1..=nombre).map(|i| i.to_string()).collect();
     let numeros: Vec<&str> = numeros.iter().map(String::as_str).collect();
     m.case(Champ::MusiqueAuto, tr("When music plays, show the Music page on screen", "Quand ça joue, montrer la page Musique sur l'écran"), c.musique_auto, x, y, 370);
@@ -901,6 +937,73 @@ fn heures() -> Vec<String> {
     (0..24).map(|h| crate::unites::heure(h, 0)).collect()
 }
 
+/// Ce que les réglages simples ne montrent pas et qui surprendrait : actif quand même.
+fn caches(c: &Config, onglet: u8, nombre: usize) -> Vec<&'static str> {
+    let alterne = c.ecrans.iter().take(nombre).any(|e| e.page != AUCUNE && e.alternance & !(1 << e.page) != 0);
+    [
+        (0, alterne, tr("pages take turns", "des pages alternent")),
+        (0, c.scenes_actives, tr("pages follow the time of day", "les pages suivent l'heure")),
+        (0, c.musique_auto, tr("Music appears when it plays", "Musique vient quand ça joue")),
+        (1, c.scenes_actives, tr("brightness follows the time of day", "la luminosité suit l'heure")),
+        (1, c.effets && c.effets_essai != 0, tr("the weather shown is a trial", "la météo montrée est un essai")),
+        (3, c.masque, tr("names and appointments are hidden", "les noms et les rendez-vous sont masqués")),
+        (4, !c.pause_auto, tr("the automatic pause is off", "la pause automatique est coupée")),
+        (4, c.devant, tr("this window stays on top", "cette fenêtre reste au premier plan")),
+    ]
+    .into_iter()
+    .filter(|t| t.0 == onglet && t.1)
+    .map(|t| t.2)
+    .collect()
+}
+
+/// « Tous les réglages », toujours à la même place, et ce que les réglages simples cachent.
+unsafe fn construire_niveau(m: &Mise, avance: bool, caches: &[&str], x: i32, y: i32, l: i32) -> i32 {
+    m.case(Champ::Avance, tr("Show all settings", "Tous les réglages"), avance, x, y, 200);
+    if avance || caches.is_empty() {
+        return y + 32;
+    }
+    let bas = m.paragraphe(&format!("{} {}.", tr("Note:", "À savoir :"), caches.join(", ")), x, y + 30, l - 130);
+    m.bouton(Champ::VoirAvance, tr("Show", "Afficher"), x + l - 120, y + 25, 120);
+    bas.max(y + 58)
+}
+
+fn personnalise(ambiance: Option<usize>) -> &'static str {
+    if ambiance.is_some() { "" } else { tr("Custom: set in detail", "Personnalisé : réglé en détail") }
+}
+
+/// Les trois ambiances, chacune avec sa phrase.
+unsafe fn construire_ambiances(m: &Mise, ambiance: Option<usize>, x: i32, mut y: i32, l: i32) -> i32 {
+    m.intertitre("Ambiance", x, y, 90);
+    let t = m.etiquette(personnalise(ambiance), x + 96, y, l - 96);
+    lire(|e| e.valeurs.push((Champ::Ambiance(0), t.0 as isize)));
+    y += 26;
+    let large = (l - 16) / 3;
+    let mut bas = y;
+    for (i, nom, phrase) in [
+        (crate::ambiance::CALME, tr("Calm", "Calme"), tr("Little movement, no weather effects: the lightest on your PC.", "Peu de mouvement, pas d'effets météo : le plus léger pour le PC.")),
+        (crate::ambiance::EQUILIBRE, tr("Balanced", "Équilibré"), tr("Smooth and light: the recommended setting.", "Fluide et léger : le réglage conseillé.")),
+        (crate::ambiance::SPECTACLE, tr("Lively", "Spectacle"), tr("Stronger weather, livelier pages: uses a little more power.", "Météo marquée, pages plus vives : consomme un peu plus.")),
+    ] {
+        let x = x + i as i32 * (large + 8);
+        let b = m.champ(Champ::Ambiance(i), w!("BUTTON"), nom, (BS_AUTOCHECKBOX | BS_PUSHLIKE) as u32, x, y, large, 30);
+        SendMessageW(b, BM_SETCHECK, Some(WPARAM(usize::from(ambiance == Some(i)))), None);
+        bas = bas.max(m.paragraphe(phrase, x, y + 34, large));
+    }
+    bas + 8
+}
+
+/// Enfonce le bouton de l'ambiance en cours, sans reconstruire la fenêtre : une liste ouverte se refermerait.
+unsafe fn rafraichir_ambiance() {
+    let Some(t) = lire(|e| e.valeurs.iter().find(|x| x.0 == Champ::Ambiance(0)).map(|x| x.1)) else { return };
+    let ambiance = crate::ambiance::en_cours(&crate::config(), crate::accueil::ecrans().len());
+    let _ = SetWindowTextW(h(t), &HSTRING::from(personnalise(ambiance)));
+    for (ch, b) in lire(|e| e.champs.clone()) {
+        if let Champ::Ambiance(i) = ch {
+            SendMessageW(h(b), BM_SETCHECK, Some(WPARAM(usize::from(ambiance == Some(i)))), None);
+        }
+    }
+}
+
 unsafe fn construire() {
     let Some(f) = poignee() else { return };
     let c = crate::accueil::reglages();
@@ -908,17 +1011,20 @@ unsafe fn construire() {
     // Le clavier revient au même champ après la reconstruction ; quitter un champ de saisie l'enregistre.
     let focus = GetFocus().0 as isize;
     let focus = lire(|e| e.champs.iter().find(|x| x.1 == focus).map(|x| x.0));
+    // Ce bouton disparaît une fois utilisé ; la case qu'il coche est juste au-dessus.
+    let focus = if focus == Some(Champ::VoirAvance) { Some(Champ::Avance) } else { focus };
     if focus.is_some() {
         let _ = SetFocus(Some(f));
     }
-    let (onglet, sel, fins, auto, defile, police, titre) = lire(|e| {
+    let (onglet, sel, avance, defile, police, titre) = lire(|e| {
         e.ecran = e.ecran.min(ecrans.len().min(crate::config::MAX_ECRANS).saturating_sub(1));
         e.champs.clear();
         e.valeurs.clear();
         e.conso = 0;
         e.assistant = 0;
+        e.assistant_vu = None;
         (e.maj_texte, e.maj_vue) = (0, None);
-        (e.onglet, e.ecran, e.fins, e.auto, e.defile, e.police, e.titre)
+        (e.onglet, e.ecran, e.avance.unwrap_or(c.avance), e.defile, e.police, e.titre)
     });
     SendMessageW(f, WM_SETREDRAW, Some(WPARAM(0)), None);
     while let Ok(enfant) = GetWindow(f, GW_CHILD) {
@@ -939,6 +1045,10 @@ unsafe fn construire() {
         SendMessageW(b, BM_SETCHECK, Some(WPARAM(usize::from(onglet == i as u8))), None);
     }
     let mut y = 56;
+    // « Mon compagnon » montre toujours tout.
+    if onglet != 2 {
+        y = construire_niveau(&m, avance, &caches(&c, onglet, ecrans.len()), x, 50, l);
+    }
 
     if onglet == 0 {
         m.creer(crate::nom::PLAN, "", 0, x, y, l, 130, 1);
@@ -953,7 +1063,7 @@ unsafe fn construire() {
         let pages = crate::config::choix_pages();
         let vignettes: Vec<Champ> = pages.iter().map(|&p| Champ::Page(p)).collect();
         y = m.vignettes(&vignettes, x, y, l);
-        if e.page != AUCUNE {
+        if avance && e.page != AUCUNE {
             m.etiquette(tr("Alternate with", "Alterner avec"), x, y + 2, 110);
             let mut cx = x + 120;
             for p in pages.iter().copied().filter(|&p| p != AUCUNE && p != e.page) {
@@ -969,48 +1079,52 @@ unsafe fn construire() {
             }
             y += 36;
         }
-        y = construire_page(&m, &c, e, fins, x, y, l);
-        y += 6;
-        let fleche = if auto { "▾" } else { "▸" };
-        m.bouton(Champ::Auto, &format!("{fleche} {}", tr("Change pages automatically", "Changer de page automatiquement")), x, y, 270);
-        y += 40;
-        if auto {
+        if avance {
+            y = construire_page(&m, &c, e, x, y, l) + 6;
             y = construire_automatismes(&m, &c, ecrans.len(), x, y, l) + 8;
         }
         m.annuler(x, y);
-        m.bouton(Champ::Reinitialiser, tr("Reset this page", "Réinitialiser cette page"), x + l - 200, y, 200);
+        if avance {
+            m.bouton(Champ::Reinitialiser, tr("Reset this page", "Réinitialiser cette page"), x + l - 200, y, 200);
+        }
         y += 40;
     } else if onglet == 1 {
+        y = construire_ambiances(&m, crate::ambiance::en_cours(&c, ecrans.len()), x, y, l);
+        // Au-dessus des vignettes : en dessous, il fallait faire défiler pour les trouver.
+        m.intertitre(tr("Theme", "Thème"), x, y, 90);
+        m.bouton(Champ::ThemeImporter, tr("Import a theme (.zip)…", "Importer un thème (.zip)…"), x + l - 200, y - 5, 200);
+        y += 28;
+        m.case(Champ::ThemeHasard, tr("A random theme at each start", "Un thème au hasard à chaque démarrage"), c.theme_hasard, x, y, l);
+        y += 30;
         crate::themes::rescanner();
         let vignettes: Vec<Champ> = crate::themes::liste().iter().map(|t| Champ::Theme(t.0)).collect();
         y = m.vignettes(&vignettes, x, y, l);
         for (dossier, raison) in crate::themes::ignores() {
             y = m.paragraphe(&format!("{} {dossier}. {raison}", tr("Theme not shown:", "Thème écarté :")), x, y, l);
         }
-        m.bouton(Champ::ThemeImporter, tr("Import a theme (.zip)…", "Importer un thème (.zip)…"), x, y, 200);
-        m.bouton(Champ::Partager, tr("Share my desktop", "Partager mon bureau"), x + 210, y, 170);
-        y += 38;
-        m.case(Champ::ThemeHasard, tr("A random theme at each start", "Un thème au hasard à chaque démarrage"), c.theme_hasard, x, y, l);
+        m.bouton(Champ::Partager, tr("Share my desktop", "Partager mon bureau"), x, y, 170);
         y += 38;
         m.etiquette(tr("Brightness", "Luminosité"), x, y, 130);
         m.liste(Champ::Luminosite, &luminosites(), c.luminosite, x + 140, y, 180);
         y += 34;
-        m.etiquette(tr("Maximum smoothness", "Fluidité maximale"), x, y, 138);
-        m.liste(Champ::FluiditeMax, &fluidites(), c.fluidite_max, x + 140, y, 180);
-        y += 34;
-        m.case(Champ::Transitions, tr("Soft transitions between pages", "Transitions douces entre les pages"), c.transitions, x, y, l);
-        y += 38;
-        m.intertitre(tr("Weather on the scenery", "Météo sur le décor"), x, y, l);
-        y += 26;
-        let ville = crate::lieu::actuel();
-        let ou = if ville.connu() { ville.lieu } else { tr("choose a city in “My data”", "choisir une ville dans « Mes données »").into() };
-        m.case(Champ::Effets, &format!("{} ({ou})", tr("Live", "Temps réel")), c.effets, x, y, l);
-        y += 32;
-        m.etiquette(tr("Intensity", "Intensité"), x, y, 70);
-        m.liste(Champ::EffetsIntensite, &choix(["Discreet", "Normal", "Strong"], crate::effets::INTENSITES), c.effets_intensite, x + 76, y, 130);
-        m.etiquette(tr("Try", "Essayer"), x + 224, y, 60);
-        m.liste(Champ::EffetsEssai, &choix(["Real weather", "Sun", "Clouds", "Mist", "Rain", "Snow", "Storm"], crate::meteo::ESSAIS), c.effets_essai, x + 290, y, 150);
-        y += 42;
+        if avance {
+            m.etiquette(tr("Maximum smoothness", "Fluidité maximale"), x, y, 138);
+            m.liste(Champ::FluiditeMax, &fluidites(), c.fluidite_max, x + 140, y, 180);
+            y += 34;
+            m.case(Champ::Transitions, tr("Soft transitions between pages", "Transitions douces entre les pages"), c.transitions, x, y, l);
+            y += 38;
+            m.intertitre(tr("Weather on the scenery", "Météo sur le décor"), x, y, l);
+            y += 26;
+            let ville = crate::lieu::actuel();
+            let ou = if ville.connu() { ville.lieu } else { tr("choose a city in “My data”", "choisir une ville dans « Mes données »").into() };
+            m.case(Champ::Effets, &format!("{} ({ou})", tr("Live", "Temps réel")), c.effets, x, y, l);
+            y += 32;
+            m.etiquette(tr("Intensity", "Intensité"), x, y, 70);
+            m.liste(Champ::EffetsIntensite, &choix(["Discreet", "Normal", "Strong"], crate::effets::INTENSITES), c.effets_intensite, x + 76, y, 130);
+            m.etiquette(tr("Try", "Essayer"), x + 224, y, 60);
+            m.liste(Champ::EffetsEssai, &choix(["Real weather", "Sun", "Clouds", "Mist", "Rain", "Snow", "Storm"], crate::meteo::ESSAIS), c.effets_essai, x + 290, y, 150);
+            y += 42;
+        }
         m.annuler(x, y);
         y += 40;
     } else if onglet == 2 {
@@ -1035,9 +1149,9 @@ unsafe fn construire() {
             y += 40;
         }
     } else if onglet == 3 {
-        y = donnees::construire(&m, &c, x, y, l);
+        y = donnees::construire(&m, &c, avance, x, y, l);
     } else {
-        y = construire_systeme(&m, &c, x, y, l);
+        y = construire_systeme(&m, &c, avance, x, y, l);
     }
     lire(|e| {
         e.hauteur_min = m.px(y + 8);
@@ -1056,98 +1170,251 @@ fn themes_animal() -> Vec<usize> {
     crate::themes::liste().into_iter().map(|t| t.0).filter(|&i| i < crate::commun::THEMES.len()).collect()
 }
 
+/// Pour `--apercu reglages2 … --animal`.
+pub fn voir_animal() {
+    compagnon::ANIMAL.store(true, Ordering::Relaxed);
+}
+
+/// L'animal fait pour un thème qu'un bouton peut rendre valable partout : celui choisi à l'étape 1 ; sans choix et
+/// sans animal de base, celui du thème affiché, sinon le premier trouvé.
+fn animal_a_partager(choix: Option<usize>, affiche: usize) -> Option<usize> {
+    use crate::assistant as a;
+    let a_un = |t: &usize| a::animal_installe(crate::commun::THEMES[*t].0).is_some();
+    match choix {
+        Some(t) => Some(t).filter(|t| a_un(t) && !a::deja_partout(*t)),
+        None if a::animal_installe(a::BASE).is_some() => None,
+        None => std::iter::once(affiche).chain(themes_animal()).find(a_un),
+    }
+}
+
+/// Ce que montre chaque thème, en quelques lignes.
+fn resume_animaux(tenue: bool) -> String {
+    use crate::chat::Source;
+    let mut groupes: [Vec<&str>; 3] = Default::default();
+    for (_, t) in crate::themes::liste() {
+        let g = match crate::chat::source_pour(&t.chat, tenue) {
+            Source::Sien => 0,
+            Source::Base => 1,
+            Source::Costume | Source::Livre => 2,
+        };
+        groupes[g].push(t.nom());
+    }
+    let titres = [tr("Your pet, in costume", "Votre animal, en costume"), tr("Your base pet", "Votre animal de base"), tr("Supplied cat", "Chat livré")];
+    let mut lignes: Vec<String> = titres.into_iter().zip(groupes).filter(|(_, g)| !g.is_empty()).map(|(t, g)| format!("{t}{} {}", tr(":", " :"), g.join(", "))).collect();
+    if !tenue {
+        lignes.push(tr("“Theme outfit” is unticked (right-click menu): pets made for one theme and supplied costumes are not shown.", "« Tenue du thème » est décochée (menu du clic droit) : les animaux faits pour un thème et les costumes livrés ne sont pas montrés.").into());
+    }
+    lignes.join("\n")
+}
+
+/// « Mon animal » : cinq étapes, une par ligne, la prochaine en gras avec « ▸ ».
 unsafe fn construire_animal(m: &Mise, c: &Config, x: i32, mut y: i32, l: i32) -> i32 {
+    use crate::assistant as a;
     m.intertitre(tr("My pet as the companion", "Mon animal comme compagnon"), x, y, l);
     y += 26;
     y = m.paragraphe(
         tr(
-            "The companion can become your pet, in the theme's costume. The program sends nothing: you give the sheets and the photo to the image AI of your choice yourself.",
-            "Le compagnon peut devenir votre animal, dans le costume du thème. Rien n'est envoyé par le programme : vous donnez vous-même les planches et la photo à l'IA d'images de votre choix.",
+            "The companion can become your pet, with or without a theme's costume. The program sends nothing: you give the sheets and the photo to the image AI of your choice yourself.",
+            "Le compagnon peut devenir votre animal, avec ou sans le costume d'un thème. Rien n'est envoyé par le programme : vous donnez vous-même les planches et la photo à l'IA d'images de votre choix.",
         ),
         x, y, l,
     );
-    y += 6;
-    let theme = lire(|e| e.assistant_theme).unwrap_or(crate::themes::theme(c.theme).style);
-    m.etiquette(tr("Theme", "Thème"), x, y, 60);
+    y = m.paragraphe(&resume_animaux(c.chat_collier), x, y, l) + 8;
+
+    let choix = lire(|e| e.assistant_theme);
+    let affiche = crate::themes::theme(c.theme).style;
+    let v = a::avancement(choix);
+    lire(|e| e.assistant_vu = Some(v));
+    let suivante = if v.faites == 0 { 2 } else { v.faites + 1 };
+    // Titre à gauche, boutons et explication à droite.
+    let (d, reste) = (x + 200, l - 200);
+    let titre = |n: u8, texte: &str, y: i32| {
+        let marque = if n <= v.faites { "✓" } else if n == suivante { "▸" } else { "   " };
+        let t = format!("{marque} {n}. {texte}");
+        if n == suivante {
+            m.intertitre(&t, x, y + 5, 196);
+        } else {
+            m.etiquette(&t, x, y + 5, 196);
+        }
+    };
+    let d_abord = if v.faites == 5 { tr("To redo it: step 2 first.", "Pour le refaire : d'abord l'étape 2.") } else { tr("First: step 2.", "D'abord l'étape 2.") };
+
+    titre(1, tr("Theme and photo", "Thème et photo"), y);
     let rangs = themes_animal();
-    let noms: Vec<&str> = rangs.iter().map(|&i| crate::themes::theme(i).nom()).collect();
-    m.liste(Champ::AssistantTheme, &noms, rangs.iter().position(|&i| i == theme).unwrap_or(0), x + 66, y, 200);
-    y += 38;
-    m.bouton(Champ::AssistantPhoto, tr("Choose the photo…", "Choisir la photo…"), x, y, 170);
-    let photo = crate::assistant::photo().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-    m.etiquette(photo.as_deref().unwrap_or(tr("no photo (optional)", "aucune photo (facultative)")), x + 182, y + 5, l - 182);
-    y += 40;
-    m.bouton(Champ::AssistantPreparer, tr("1. Prepare the folder", "1. Préparer le dossier"), x, y, 200);
-    m.bouton(Champ::AssistantPrompts, tr("Prompts to copy", "Prompts à copier"), x + 212, y, 150);
-    m.bouton(Champ::AssistantDossier, tr("Open the folder", "Ouvrir le dossier"), x + 374, y, 150);
+    let mut noms = vec![tr("All themes (no costume)", "Tous les thèmes (sans costume)").to_string()];
+    noms.extend(rangs.iter().map(|&i| format!("{} ({})", crate::themes::theme(i).nom(), tr("with its costume", "avec son costume"))));
+    let noms: Vec<&str> = noms.iter().map(String::as_str).collect();
+    let sel = choix.and_then(|t| rangs.iter().position(|&i| i == t)).map_or(0, |k| k + 1);
+    m.liste(Champ::AssistantTheme, &noms, sel, d, y + 5, reste.min(300));
     y += 36;
-    m.bouton(Champ::AssistantDecouper, tr("2. Cut out the 8 pictures", "2. Découper les 8 images"), x, y, 200);
-    m.bouton(Champ::AssistantInstaller, tr("3. Install", "3. Installer"), x + 212, y, 150);
-    m.bouton(Champ::AssistantRetirer, tr("Remove my pet", "Retirer mon animal"), x + 374, y, 150);
-    y += 40;
-    let t = m.etiquette(&crate::assistant::message(), x, y, l);
+    m.bouton(Champ::AssistantPhoto, tr("Choose the photo…", "Choisir la photo…"), d, y, 170);
+    if a::photo(choix).is_some() {
+        m.bouton(Champ::AssistantSansPhoto, tr("No photo", "Sans photo"), d + 178, y, 110);
+        m.etiquette(tr("kept", "gardée"), d + 296, y + 5, reste - 296);
+    } else {
+        m.etiquette(tr("none (optional)", "aucune (facultative)"), d + 180, y + 5, reste - 180);
+    }
+    y += 36;
+    if let Some(t) = animal_a_partager(choix, affiche) {
+        let texte = match choix {
+            Some(_) => tr("Use this pet in every theme", "Utiliser cet animal dans tous les thèmes").to_string(),
+            // « && » : sur un bouton, un seul « & » soulignerait la lettre suivante au lieu de s'afficher.
+            None => {
+                let nom = crate::themes::theme(t).nom().replace('&', "&&");
+                if anglais() { format!("Use everywhere the pet of “{nom}”") } else { format!("Utiliser partout l'animal de « {nom} »") }
+            }
+        };
+        m.bouton(Champ::AssistantPartout, &texte, d, y, reste.min(350));
+        let aide = if choix.is_some() && a::animal_installe(a::BASE).is_some() {
+            tr("It keeps that costume in the other themes, and replaces your base pet (set aside, not deleted).", "Il gardera ce costume dans les autres thèmes, et remplace votre animal de base (mis de côté, pas effacé).")
+        } else {
+            tr("It keeps that costume in the other themes.", "Il gardera ce costume dans les autres thèmes.")
+        };
+        y = m.paragraphe(aide, d, y + 32, reste);
+    }
+    y += 4;
+
+    titre(2, tr("Prepare the folder", "Préparer le dossier"), y);
+    m.bouton(Champ::AssistantPreparer, tr("Prepare", "Préparer"), d, y, 150);
+    let aide = if !v.preparee {
+        tr("Creates the sheets to redraw and the texts to copy.", "Crée les planches à retoucher et les textes à copier.")
+    } else if v.photo_neuve {
+        tr("To redo: the new photo is not in the folder yet.", "À refaire : la nouvelle photo n'est pas encore dans le dossier.")
+    } else {
+        tr("Folder ready.", "Dossier prêt.")
+    };
+    y = m.paragraphe(aide, d, y + 32, reste) + 4;
+
+    titre(3, tr("Pictures to your AI", "Images à votre IA"), y);
+    for (ch, texte, dx) in [(Champ::AssistantPrompts, tr("Texts to copy", "Textes à copier"), 0), (Champ::AssistantDossier, tr("Open the folder", "Ouvrir le dossier"), 158)] {
+        let b = m.bouton(ch, texte, d + dx, y, 150);
+        let _ = EnableWindow(b, v.preparee);
+    }
+    let aide = if v.preparee {
+        tr(
+            "Give the sheets and the texts to your AI, then save the 8 pictures it returns in “resultats” (1.png to 8.png, or in order).",
+            "Donnez les planches et les textes à votre IA, puis enregistrez les 8 images reçues dans « resultats » (1.png à 8.png, ou dans l'ordre).",
+        )
+    } else {
+        d_abord
+    };
+    y = m.paragraphe(aide, d, y + 32, reste) + 4;
+
+    titre(4, tr("Cut out the pictures", "Découper les 8 images"), y);
+    let b = m.bouton(Champ::AssistantDecouper, tr("Cut out", "Découper"), d, y, 150);
+    let _ = EnableWindow(b, v.images == 8 && !v.photo_neuve);
+    let aide = match v.images {
+        _ if v.photo_neuve => d_abord.to_string(),
+        8 => tr("8 pictures received in “resultats”.", "8 images reçues dans « resultats ».").to_string(),
+        n if v.preparee => format!("{} {n}{}", tr("8 pictures are needed in “resultats” (found:", "Il faut 8 images dans « resultats » (trouvées :"), ")."),
+        _ => d_abord.to_string(),
+    };
+    y = m.paragraphe(&aide, d, y + 32, reste) + 4;
+
+    titre(5, tr("Install", "Installer"), y);
+    let b = m.bouton(Champ::AssistantInstaller, tr("Install", "Installer"), d, y, 150);
+    let _ = EnableWindow(b, v.atlas);
+    let aide = match (v.faites, choix) {
+        _ if v.photo_neuve => d_abord,
+        (5, None) => tr("Installed: shown in the themes that have no pet of their own.", "Installé : visible dans les thèmes qui n'ont pas leur propre animal."),
+        (5, Some(_)) => tr("Installed for this theme (shown with “Theme outfit” ticked).", "Installé pour ce thème (visible avec « Tenue du thème » cochée)."),
+        (4, _) => tr("Check the preview, then install.", "Vérifiez l'aperçu, puis installez."),
+        _ if v.atlas => tr("The last cut-out is older than your pictures: redo step 4.", "La dernière découpe date d'avant vos images : refaites l'étape 4."),
+        _ => tr("First: step 4.", "D'abord l'étape 4."),
+    };
+    y = m.paragraphe(aide, d, y + 32, reste) + 4;
+
+    // Deux lignes : certains messages d'échec sont longs.
+    let t = m.creer(w!("STATIC"), &a::message(), SS_NOPREFIX, x, y, l, 40, 0);
     lire(|e| e.assistant = t.0 as isize);
-    y += 32;
+    y += 46;
+    if v.installe {
+        m.bouton(Champ::AssistantRetirer, tr("Remove my pet", "Retirer mon animal"), x, y, 196);
+        let ou = if choix.is_some() { tr("this theme's pet; the file is set aside, not deleted", "celui de ce thème ; le fichier est mis de côté, pas effacé") } else { tr("the base pet; the file is set aside, not deleted", "l'animal de base ; le fichier est mis de côté, pas effacé") };
+        y = m.paragraphe(ou, d, y + 5, reste) + 12;
+    }
+
     m.intertitre(tr("Page scenery", "Décors des pages"), x, y, l);
     y += 28;
-    m.bouton(Champ::AssistantDecors, tr("Scenery prompts", "Prompts des décors"), x, y, 200);
-    m.etiquette(tr("after “Prepare the folder”", "après « Préparer le dossier »"), x + 212, y + 5, l - 212);
-    y + 42
+    let b = m.bouton(Champ::AssistantDecors, tr("Scenery texts", "Textes pour les décors"), x, y, 196);
+    let _ = EnableWindow(b, v.preparee);
+    let aide = if v.preparee {
+        format!("{} {}.", tr("Optional: matching wallpapers, for the theme", "Facultatif : des fonds d'écran assortis, pour le thème"), crate::themes::theme(choix.unwrap_or(affiche)).nom())
+    } else {
+        d_abord.to_string()
+    };
+    m.paragraphe(&aide, d, y + 5, reste) + 16
 }
 
-unsafe fn construire_systeme(m: &Mise, c: &Config, x: i32, mut y: i32, l: i32) -> i32 {
+unsafe fn construire_systeme(m: &Mise, c: &Config, avance: bool, x: i32, mut y: i32, l: i32) -> i32 {
     m.etiquette(tr("Language", "Langue"), x, y, 130);
     m.liste(Champ::Langue, &[tr("Same as Windows", "Celle de Windows"), "English", "Français"], usize::from(c.langue), x + 140, y, 180);
-    y += 32;
-    m.etiquette(tr("Temperatures", "Températures"), x, y, 130);
-    m.liste(Champ::Temperature, &[tr("As in my country", "Comme dans mon pays"), "°C", "°F"], usize::from(c.temperature), x + 140, y, 180);
-    y += 36;
+    y += if avance { 32 } else { 36 };
+    if avance {
+        m.etiquette(tr("Temperatures", "Températures"), x, y, 130);
+        m.liste(Champ::Temperature, &[tr("As in my country", "Comme dans mon pays"), "°C", "°F"], usize::from(c.temperature), x + 140, y, 180);
+        y += 36;
+    }
     m.case(Champ::Demarrage, tr("Start with Windows", "Démarrer avec Windows"), crate::autostart_get(), x, y, l);
-    y += 28;
-    m.case(Champ::PauseAuto, tr("Automatic pause (maximized window, full-screen game or video)", "Pause automatique (fenêtre maximisée, jeu ou vidéo en plein écran)"), c.pause_auto, x, y, l);
-    y += 26;
-    y = m.paragraphe(tr("A locked session always pauses everything.", "La session verrouillée met toujours tout en pause."), x + 20, y, l - 20);
-    m.case(Champ::Leger, tr("Light mode (10 frames per second at most, no weather effects or transitions)", "Mode léger (10 images par seconde au plus, sans effets météo ni fondus)"), crate::materiel::est_leger(c), x, y, l);
-    y += 28;
-    m.case(Champ::Devant, tr("Keep this window on top", "Garder cette fenêtre au premier plan"), c.devant, x, y, l);
-    y += 36;
-    m.bouton(Champ::Accueil, tr("Open the welcome window again", "Rouvrir la fenêtre d'accueil"), x, y, 220);
-    m.bouton(Champ::Pause, if crate::en_pause() { tr("Resume", "Reprendre") } else { tr("Pause", "Mettre en pause") }, x + 230, y, 140);
-    m.bouton(Champ::Redemarrer, tr("Restart", "Redémarrer"), x + 380, y, 130);
-    y += 44;
-    m.intertitre(tr("Current usage of the program", "Consommation actuelle du programme"), x, y, l);
-    y += 24;
-    let t = m.etiquette(tr("measuring…", "mesure en cours…"), x, y, l);
-    lire(|e| {
-        e.conso = t.0 as isize;
-        e.mesure = None;
-    });
-    rafraichir_conso();
-    y += 34;
+    y += if avance { 28 } else { 38 };
+    if avance {
+        m.case(Champ::PauseAuto, tr("Automatic pause (maximized window, full-screen game or video)", "Pause automatique (fenêtre maximisée, jeu ou vidéo en plein écran)"), c.pause_auto, x, y, l);
+        y += 26;
+        y = m.paragraphe(tr("A locked session always pauses everything.", "La session verrouillée met toujours tout en pause."), x + 20, y, l - 20);
+        m.case(Champ::Devant, tr("Keep this window on top", "Garder cette fenêtre au premier plan"), c.devant, x, y, l);
+        y += 36;
+        m.bouton(Champ::Accueil, tr("Open the welcome window again", "Rouvrir la fenêtre d'accueil"), x, y, 220);
+        m.bouton(Champ::Pause, if crate::en_pause() { tr("Resume", "Reprendre") } else { tr("Pause", "Mettre en pause") }, x + 230, y, 140);
+        m.bouton(Champ::Redemarrer, tr("Restart", "Redémarrer"), x + 380, y, 130);
+        y += 44;
+        m.intertitre(tr("Current usage of the program", "Consommation actuelle du programme"), x, y, l);
+        y += 24;
+        let t = m.etiquette(tr("measuring…", "mesure en cours…"), x, y, l);
+        lire(|e| {
+            e.conso = t.0 as isize;
+            e.mesure = None;
+        });
+        rafraichir_conso();
+        y += 34;
+    }
     lire(|e| e.maj_haut = m.px(y - 8));
-    m.intertitre(&format!("{} {}", crate::nom::NOM, crate::nouveaute::VERSION), x, y, l);
-    y += 24;
+    m.intertitre(&format!("{} {}", crate::nom::NOM, crate::nouveaute::VERSION), x, y, 220);
+    let ouvert = lire(|e| e.journal);
+    let b = m.champ(Champ::Journal, w!("BUTTON"), tr("What's new", "Notes de version"), (BS_AUTOCHECKBOX | BS_PUSHLIKE) as u32, x + 230, y - 5, 180, 28);
+    SendMessageW(b, BM_SETCHECK, Some(WPARAM(usize::from(ouvert))), None);
+    y += 30;
+    if ouvert {
+        m.champ(Champ::JournalTexte, w!("EDIT"), &lisible(crate::nouveaute::journal(anglais())), ZONE_NOTES, x, y, l, 200);
+        y += 208;
+    }
     if cfg!(feature = "perso") {
         y = m.paragraphe(&compile_le(), x, y, l) + 8;
     } else if crate::maj::active() {
         y = construire_maj(m, c, x, y, l);
     }
+    // Aide et retrait en simple aussi : ceux qui essaient le programme en ont besoin pour répondre.
     m.intertitre(tr("Help and removal", "Aide et retrait"), x, y, l);
     y += 24;
-    m.bouton(Champ::Diagnostic, tr("Copy the diagnostic", "Copier le diagnostic"), x, y, 200);
-    m.bouton(Champ::ToutRetirer, tr("Remove everything…", "Tout retirer…"), x + 210, y, 160);
+    let public = !cfg!(feature = "perso");
+    if public {
+        m.bouton(Champ::Avis, tr("Give feedback", "Donner mon avis"), x, y, 180);
+    }
+    m.bouton(Champ::Diagnostic, tr("Copy the diagnostic", "Copier le diagnostic"), if public { x + 190 } else { x }, y, 180);
+    m.bouton(Champ::ToutRetirer, tr("Remove everything…", "Tout retirer…"), x + l - 160, y, 160);
     y += 34;
-    y = m.paragraphe(tr("Diagnostic: Windows version, screens, graphics card and pages. No name, folder, city or key.", "Diagnostic : version de Windows, écrans, carte graphique et pages. Ni nom, ni dossier, ni ville, ni clé."), x, y, l) + 8;
-    if !cfg!(feature = "perso") {
-        m.bouton(Champ::Avis, tr("Give feedback", "Donner mon avis"), x, y, 200);
-        y += 34;
+    if public {
         y = m.paragraphe(
             tr(
-                "A problem or an idea: this opens a GitHub page in your browser (sending needs a GitHub account). Nothing is attached: paste the diagnostic there if you wish (“Copy the diagnostic”).",
-                "Un problème ou une idée : ouvre une page GitHub dans votre navigateur (l'envoi demande un compte GitHub). Rien n'est joint : collez-y le diagnostic si vous le souhaitez (« Copier le diagnostic »).",
+                "A problem or an idea: “Give feedback” opens a GitHub page in your browser (sending needs a GitHub account). Nothing is attached: paste the diagnostic there if you wish.",
+                "Un problème ou une idée : « Donner mon avis » ouvre une page GitHub dans votre navigateur (l'envoi demande un compte GitHub). Rien n'est joint : collez-y le diagnostic si vous le souhaitez.",
             ),
             x, y, l,
-        ) + 8;
+        );
+    }
+    y = m.paragraphe(tr("Diagnostic: Windows version, screens, graphics card and pages. No name, folder, city or key.", "Diagnostic : version de Windows, écrans, carte graphique et pages. Ni nom, ni dossier, ni ville, ni clé."), x, y, l) + 8;
+    if !avance {
+        m.annuler(x, y);
+        return y + 40;
     }
     m.intertitre(tr("Credits", "Mentions"), x, y, l);
     y += 24;
@@ -1193,8 +1460,7 @@ unsafe fn construire_maj(m: &Mise, c: &Config, x: i32, mut y: i32, l: i32) -> i3
         let essai = if o.essai { tr(" · test version", " · version d'essai") } else { "" };
         m.intertitre(&format!("Version {} · {mo} {}{essai}", o.version, tr("MB", "Mo")), x, y, l);
         y += 24;
-        // ES_MULTILINE, ES_AUTOVSCROLL, ES_READONLY.
-        m.champ(Champ::Notes, w!("EDIT"), &lisible(&o.notes), 0x4 | 0x40 | 0x800 | WS_BORDER.0 | WS_VSCROLL.0, x, y, l, 130);
+        m.champ(Champ::Notes, w!("EDIT"), &lisible(crate::nouveaute::dans_la_langue(&o.notes, anglais())), ZONE_NOTES, x, y, l, 130);
         y += 138;
         for (ch, texte, dx, large, actif) in [
             (Champ::MettreAJour, tr("Update", "Mettre à jour"), 0, 160, !v.occupe),
@@ -1209,6 +1475,9 @@ unsafe fn construire_maj(m: &Mise, c: &Config, x: i32, mut y: i32, l: i32) -> i3
     lire(|e| e.maj_vue = Some(v));
     y + 4
 }
+
+/// Zone de texte des notes : ES_MULTILINE, ES_AUTOVSCROLL, ES_READONLY, avec sa barre de défilement.
+const ZONE_NOTES: u32 = 0x4 | 0x40 | 0x800 | WS_BORDER.0 | WS_VSCROLL.0;
 
 /// Les notes d'une version (Markdown) en texte simple, pour une zone de texte de Windows.
 fn lisible(notes: &str) -> String {
@@ -1253,9 +1522,16 @@ unsafe fn rafraichir_maj(f: HWND) {
     }
 }
 
-unsafe fn rafraichir_assistant() {
-    let cible = lire(|e| e.assistant);
-    if cible != 0 {
+/// Une fois par seconde : le message, et toute la page quand une étape avance (image déposée, découpe finie).
+unsafe fn rafraichir_assistant(f: HWND) {
+    let (cible, vu, choix) = lire(|e| (e.assistant, e.assistant_vu, e.assistant_theme));
+    if cible == 0 {
+        return;
+    }
+    if vu.is_some_and(|v| v != crate::assistant::avancement(choix)) {
+        construire();
+        ajuster_hauteur(f);
+    } else {
         let _ = SetWindowTextW(h(cible), &HSTRING::from(crate::assistant::message()));
     }
 }
@@ -1342,6 +1618,17 @@ unsafe fn action(ch: Champ, valeur: usize) {
             lire(|e| (e.onglet, e.defile) = (n, 0));
             reconstruire = true;
         }
+        // Une façon de voir les réglages : hors de « Annuler ».
+        Champ::Avance | Champ::VoirAvance => {
+            let mut c = crate::config();
+            c.avance = coche || ch == Champ::VoirAvance;
+            crate::appliquer(c);
+            reconstruire = true;
+        }
+        Champ::Ambiance(i) => {
+            changer(ch, |c| crate::ambiance::appliquer(c, i));
+            reconstruire = true;
+        }
         Champ::Devant => {
             changer(ch, |c| c.devant = coche);
             placer_devant(f, coche);
@@ -1383,24 +1670,37 @@ unsafe fn action(ch: Champ, valeur: usize) {
             *o = if coche { *o | b } else { *o & !b };
         }),
         Champ::MusiqueAuto => changer(ch, |c| c.musique_auto = coche),
-        Champ::AssistantTheme => lire(|e| e.assistant_theme = themes_animal().get(valeur).copied()),
+        Champ::AssistantTheme => {
+            lire(|e| e.assistant_theme = valeur.checked_sub(1).and_then(|i| themes_animal().get(i).copied()));
+            reconstruire = true;
+        }
         Champ::AssistantPhoto => {
             crate::assistant::choisir_photo(f);
             reconstruire = true;
         }
-        Champ::AssistantPreparer | Champ::AssistantDossier | Champ::AssistantPrompts | Champ::AssistantDecors | Champ::AssistantDecouper | Champ::AssistantInstaller | Champ::AssistantRetirer => {
+        Champ::AssistantSansPhoto => {
+            crate::assistant::oublier_photo();
+            reconstruire = true;
+        }
+        Champ::AssistantPreparer | Champ::AssistantDossier | Champ::AssistantPrompts | Champ::AssistantDecors | Champ::AssistantDecouper | Champ::AssistantInstaller | Champ::AssistantRetirer | Champ::AssistantPartout => {
             use crate::assistant as a;
-            let t = lire(|e| e.assistant_theme).unwrap_or(crate::themes::theme(crate::config().theme).style);
+            let t = lire(|e| e.assistant_theme);
+            let affiche = crate::themes::theme(crate::config().theme).style;
             match ch {
-                Champ::AssistantPreparer => a::preparer(t),
+                Champ::AssistantPreparer => a::preparer(t, affiche),
                 Champ::AssistantDossier => a::ouvrir_dossier(t, ""),
                 Champ::AssistantPrompts => a::ouvrir_dossier(t, "prompts.txt"),
-                Champ::AssistantDecors => a::ouvrir_dossier(t, "decors.txt"),
+                Champ::AssistantDecors => a::ouvrir_decors(t, affiche),
                 Champ::AssistantDecouper => a::lancer_decoupe(t),
                 Champ::AssistantInstaller => a::installer(t),
+                Champ::AssistantPartout => {
+                    if let Some(t) = animal_a_partager(t, affiche) {
+                        a::utiliser_partout(t);
+                    }
+                }
                 _ => a::retirer(t),
             }
-            rafraichir_assistant();
+            reconstruire = true;
         }
         Champ::AtelierOption(b) => changer(ch, |c| {
             let o = &mut c.ecrans[sel].atelier;
@@ -1408,6 +1708,10 @@ unsafe fn action(ch: Champ, valeur: usize) {
         }),
         Champ::MusiqueEcran => changer(ch, |c| c.musique_ecran = valeur),
         Champ::Chat => changer(ch, |c| c.chat = coche),
+        Champ::ChatEcran => {
+            changer(ch, |c| crate::chat::choisir_ecran(c, valeur));
+            reconstruire = true;
+        }
         Champ::Effets => changer(ch, |c| c.effets = coche),
         Champ::EffetsIntensite => changer(ch, |c| c.effets_intensite = valeur.min(2)),
         Champ::EffetsEssai => changer(ch, |c| c.effets_essai = valeur.min(6)),
@@ -1458,14 +1762,6 @@ unsafe fn action(ch: Champ, valeur: usize) {
         Champ::PerfPeriode => changer(ch, |c| c.ecrans[sel].perf_periode = valeur.min(3)),
         Champ::PerfProgrammes => changer(ch, |c| c.ecrans[sel].perf_programmes = coche),
         Champ::PerfSombre => changer(ch, |c| c.ecrans[sel].perf_sombre = coche),
-        Champ::Fins => {
-            lire(|e| e.fins = !e.fins);
-            reconstruire = true;
-        }
-        Champ::Auto => {
-            lire(|e| e.auto = !e.auto);
-            reconstruire = true;
-        }
         Champ::Langue => {
             changer(ch, |c| c.langue = valeur.min(2) as u8);
             let _ = SetWindowTextW(f, &HSTRING::from(format!("{} · {}", crate::nom::NOM, tr("settings", "réglages"))));
@@ -1489,7 +1785,14 @@ unsafe fn action(ch: Champ, valeur: usize) {
             crate::maj::ignorer();
             reconstruire = true;
         }
-        Champ::Notes => {}
+        Champ::Notes | Champ::JournalTexte => {}
+        Champ::Journal => {
+            lire(|e| e.journal = coche);
+            if coche {
+                crate::nouveaute::dites();
+            }
+            reconstruire = true;
+        }
         // L'accueil change les mêmes réglages : cette fenêtre lui laisse la place.
         Champ::Accueil => {
             crate::accueil::ouvrir();
@@ -1501,7 +1804,8 @@ unsafe fn action(ch: Champ, valeur: usize) {
                 e.dernier = None;
                 e.annulations.pop()
             }) {
-                c.fenetre = crate::config().fenetre;
+                let ici = crate::config();
+                (c.fenetre, c.avance) = (ici.fenetre, ici.avance);
                 crate::appliquer(c);
                 placer_devant(f, c.devant);
             }
@@ -1530,13 +1834,6 @@ unsafe fn action(ch: Champ, valeur: usize) {
         }
         Champ::Demarrage => crate::autostart_set(coche),
         Champ::Temperature => changer(ch, |c| c.temperature = valeur.min(2) as u8),
-        Champ::Leger => changer(ch, |c| {
-            crate::materiel::appliquer_leger(c);
-            if !coche {
-                let d = Config::DEFAULT;
-                (c.fluidite_max, c.effets, c.transitions) = (d.fluidite_max, d.effets, d.transitions);
-            }
-        }),
         Champ::Diagnostic => {
             let fait = crate::diagnostic::copier(f, &crate::diagnostic());
             let t = if fait { tr("Copied", "Copié") } else { tr("Copy failed", "Échec de la copie") };
@@ -1575,6 +1872,8 @@ unsafe fn action(ch: Champ, valeur: usize) {
     }
     if reconstruire {
         let _ = PostMessageW(Some(f), RECONSTRUIRE, WPARAM(0), LPARAM(0));
+    } else {
+        rafraichir_ambiance();
     }
 }
 
@@ -1623,6 +1922,16 @@ unsafe extern "system" fn procedure(f: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             } else if code == BN_CLICKED {
                 let v = SendMessageW(enfant, BM_GETCHECK, None, None).0.max(0) as usize;
                 action(champ, v);
+            }
+            LRESULT(0)
+        }
+        // Une zone de texte à plusieurs lignes garde Tab pour elle et demande au « dialogue » de passer la main :
+        // wParam dit le sens, ou désigne le champ voulu si lParam n'est pas nul.
+        WM_NEXTDLGCTL => {
+            let suivant = if lp.0 & 0xFFFF != 0 { Some(HWND(wp.0 as *mut _)) } else { GetNextDlgTabItem(f, Some(GetFocus()), wp.0 != 0).ok() };
+            if let Some(c) = suivant {
+                let _ = SetFocus(Some(c));
+                suivre_focus();
             }
             LRESULT(0)
         }
@@ -1682,7 +1991,7 @@ unsafe extern "system" fn procedure(f: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             LRESULT(0)
         }
         // Une zone de texte en lecture seule passe aussi par là ; son fond doit rester plein pour défiler.
-        WM_CTLCOLORSTATIC if lire(|e| e.champs.iter().any(|x| x.0 == Champ::Notes && x.1 == lp.0)) => {
+        WM_CTLCOLORSTATIC if lire(|e| e.champs.iter().any(|x| matches!(x.0, Champ::Notes | Champ::JournalTexte) && x.1 == lp.0)) => {
             SetBkColor(HDC(wp.0 as *mut _), COLORREF(GetSysColor(COLOR_WINDOW)));
             LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
         }
@@ -1714,7 +2023,7 @@ unsafe extern "system" fn procedure(f: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             LRESULT(0)
         }
         WM_TIMER => {
-            rafraichir_assistant();
+            rafraichir_assistant(f);
             rafraichir_conso();
             rafraichir_maj(f);
             LRESULT(0)
@@ -1830,6 +2139,21 @@ unsafe extern "system" fn procedure_plan(f: HWND, msg: u32, wp: WPARAM, lp: LPAR
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn un_reglage_cache_qui_surprendrait_est_dit() {
+        use super::*;
+        let mut c = Config { scenes_actives: false, ..Config::DEFAULT };
+        let nombres = |c: &Config| (0..5).map(|o| caches(c, o, 2).len()).collect::<Vec<_>>();
+        assert_eq!(nombres(&c), [0; 5]);
+        // Un écran débranché, ou une page qui n'alterne qu'avec elle-même : rien à dire.
+        c.ecrans[2].alternance = 1 << MUSIQUE;
+        (c.ecrans[0].page, c.ecrans[0].alternance) = (CIEL, 1 << CIEL);
+        assert_eq!(nombres(&c), [0; 5]);
+        c.ecrans[1].alternance = 1 << MUSIQUE;
+        (c.scenes_actives, c.theme_hasard, c.masque, c.pause_auto) = (true, true, true, false);
+        assert_eq!(nombres(&c), [2, 1, 0, 1, 1]);
+    }
+
     #[test]
     fn notes_lisibles() {
         assert_eq!(super::lisible("## Titre\n\n- **gras** et `code`\n  * sous-point\n"), "Titre\r\n\r\n• gras et code\r\n  • sous-point");

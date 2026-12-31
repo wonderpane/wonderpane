@@ -20,11 +20,11 @@ Each screen shows its own page, or alternates between several.
 
 ## Also
 - Six themes: Steampunk, Bokeh & dew, Celestial astrolabe, Cortex & synapses, Ink & gold leaf, Night topography. Import others as a `.zip` of images, and export a picture of your desktop with example data.
-- A companion lives on your desktop. You can turn it off. It can also be built from a photo of your pet, by copying prompts into the image AI of your choice.
+- A companion lives on your desktop. You can turn it off. It can also be built from a photo of your pet, by copying ready-made texts into the image AI of your choice.
 - Other programs can make it speak: `Wonderpane.exe --message "Build finished"`.
 - **Open my AI**: double-click the companion to open the website, application or terminal agent you chose.
 - Optional connected AI (your own key, or a model running on your PC) for short questions. Off by default.
-- If you use **Obsidian**, turn the option on to get two more pages: your notes as a graph, and your ongoing projects.
+- If you use **Obsidian**, turn the option on (Settings, **My data**, with **Show all settings** ticked) to get two more pages: your notes as a graph, and your ongoing projects.
 - English and French. °C or °F. Screens are recognised by name, and the layout keeps clear of the taskbar.
 
 ## Install
@@ -42,7 +42,9 @@ Once a day at most, Wonderpane asks GitHub whether a newer version exists. When 
 
 In the same place: **Check now**, **Receive test versions** (off by default), and the daily check, which you can untick.
 
-**Give feedback** opens a new GitHub issue in your browser with a short template (a GitHub account is needed to send it). Nothing about your PC is attached: paste the diagnostic yourself if you wish.
+After an update (built-in, setup or zip), a notification near the clock says so once; click it to read the release notes. They are also in **System**, **What's new**, offline.
+
+**Give feedback** (in **System**) opens a new GitHub issue in your browser with a short template (a GitHub account is needed to send it). Nothing about your PC is attached: paste the diagnostic yourself if you wish.
 
 To remove it: Settings, **Remove everything…**. If you used the setup, that uninstalls it, as does **Installed apps** in Windows Settings; files you added to its folder stay. If you used the zip, then delete the folder. Moved from the zip to the setup? Just delete the old folder.
 
@@ -56,7 +58,7 @@ Measured on 30 December 2026 on one PC (AMD Ryzen 7 3800X, NVIDIA RTX 2080), thr
 | Graphics card (3D engine) | 0.2 % |
 | Download | about 37 MB |
 
-Screens covered by a window are not drawn, and a game in exclusive full screen stops its screen and slows or stops the others. On battery, in energy saver, over Remote Desktop or with Windows animations off, the picture is updated only every two seconds. A light mode is turned on at first launch on modest PCs.
+Screens covered by a window are not drawn, and a game in exclusive full screen stops its screen and slows or stops the others. On battery, in energy saver, over Remote Desktop or with Windows animations off, the picture is updated only every two seconds. On modest PCs, the **Calm** ambiance is chosen at first launch (Settings, **Appearance**: Calm, Balanced or Lively).
 
 ## Privacy
 Pages are computed on your PC. The program opens no network port and sends no statistics. Its own network requests are:
@@ -109,7 +111,7 @@ Chaque écran affiche sa page, ou en alterne plusieurs.
 - D'autres programmes peuvent le faire parler : `Wonderpane.exe --message "Compilation terminée"`.
 - **Ouvrir mon IA** : un double-clic sur le compagnon ouvre le site, l'application ou l'agent en terminal choisi.
 - IA connectée en option (votre clé, ou un modèle sur votre PC) pour de courtes questions. Éteinte par défaut.
-- Avec **Obsidian** (option), deux pages de plus : vos notes en graphe et vos projets en cours.
+- Avec **Obsidian** (option : réglages, **Mes données**, « **Tous les réglages** » coché), deux pages de plus : vos notes en graphe et vos projets en cours.
 - Français et anglais. °C ou °F. Les écrans sont reconnus par leur nom et la mise en page évite la barre des tâches.
 
 ## Installer
@@ -127,7 +129,9 @@ Une fois par jour au plus, Wonderpane demande à GitHub s'il existe une version 
 
 Au même endroit : **Vérifier maintenant**, **Recevoir les versions d'essai** (éteint par défaut), et la vérification quotidienne, que vous pouvez décocher.
 
-**Donner mon avis** ouvre une nouvelle remarque GitHub dans votre navigateur, avec un modèle court (l'envoi demande un compte GitHub). Rien de votre PC n'est joint : collez vous-même le diagnostic si vous le souhaitez.
+Après une mise à jour (intégrée, setup ou zip), une notification près de l'horloge le dit une fois ; un clic ouvre les notes de version. Elles sont aussi dans **Système**, **Notes de version**, sans Internet.
+
+**Donner mon avis** (dans **Système**) ouvre une nouvelle remarque GitHub dans votre navigateur, avec un modèle court (l'envoi demande un compte GitHub). Rien de votre PC n'est joint : collez vous-même le diagnostic si vous le souhaitez.
 
 Pour l'enlever : réglages, **Tout retirer…**. Avec le setup, cela le désinstalle, tout comme **Applications installées** dans les Paramètres de Windows ; les fichiers ajoutés à son dossier restent. Avec le zip, supprimez ensuite le dossier. Passé du zip au setup ? Supprimez seulement l'ancien dossier.
 
@@ -141,7 +145,7 @@ Mesuré le 30 décembre 2026 sur un seul PC (AMD Ryzen 7 3800X, NVIDIA RTX 2080)
 | Carte graphique (moteur 3D) | 0,2 % |
 | Téléchargement | environ 37 Mo |
 
-Les écrans couverts par une fenêtre ne sont pas dessinés ; un jeu en plein écran exclusif arrête son écran et ralentit ou arrête les autres. Sur batterie, en économie d'énergie, en bureau à distance ou avec les animations de Windows éteintes, l'image n'est mise à jour que toutes les deux secondes. Un mode léger s'allume au premier lancement sur un PC modeste.
+Les écrans couverts par une fenêtre ne sont pas dessinés ; un jeu en plein écran exclusif arrête son écran et ralentit ou arrête les autres. Sur batterie, en économie d'énergie, en bureau à distance ou avec les animations de Windows éteintes, l'image n'est mise à jour que toutes les deux secondes. Sur un PC modeste, l'ambiance **Calme** est choisie au premier lancement (réglages, **Apparence** : Calme, Équilibré ou Spectacle).
 
 ## Vie privée
 Les pages sont calculées sur votre PC. Le programme n'ouvre aucun port et n'envoie aucune statistique. Ses requêtes réseau :

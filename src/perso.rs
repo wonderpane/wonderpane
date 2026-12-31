@@ -107,6 +107,10 @@ pub fn fictif() {
 }
 
 pub fn get() -> &'static Perso {
+    // Les tests tournent ensemble : le premier arrivé fixerait sinon une configuration vide pour tous.
+    if cfg!(test) {
+        fictif();
+    }
     P.get_or_init(|| {
         let Some(f) = crate::config::dossier().map(|d| d.join("perso.toml")) else { return Perso::default() };
         match std::fs::read_to_string(&f) {

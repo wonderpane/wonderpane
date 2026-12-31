@@ -3,7 +3,6 @@
 // Texte brut, 200 caractères au plus, fréquence limitée. Aucun port réseau, rien n'est exécuté.
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -124,30 +123,65 @@ pub unsafe fn apporter(principale: HWND, texte: &str) {
     }
 }
 
-/// La notification à l'écran annonce-t-elle une mise à jour ? Seul ce clic-là ouvre quelque chose.
-static BULLE_MAJ: AtomicBool = AtomicBool::new(false);
-
-/// La notification affichée est cliquée ou passée : on l'oublie. Vrai si elle annonçait une mise à jour.
-pub fn bulle_finie() -> bool {
-    BULLE_MAJ.swap(false, Ordering::Relaxed)
+/// Ce qu'un clic sur la notification à l'écran ouvre ; un message n'ouvre rien.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Clic {
+    Rien,
+    Maj,
+    Notes,
 }
 
-/// Une nouvelle version, s'il faut l'annoncer. L'appelant écarte les jeux et les pleins écrans.
+/// La dernière notification partie de l'icône, tant qu'elle n'est ni cliquée ni passée.
+static BULLE: Mutex<Option<(Clic, Instant)>> = Mutex::new(None);
+/// Windows ne dit pas toujours qu'une notification est passée (heures calmes) : après ce temps, la place est libre.
+const DUREE: Duration = Duration::from_secs(30);
+
+fn recente(bulle: Option<(Clic, Instant)>, maintenant: Instant) -> Option<Clic> {
+    bulle.filter(|b| maintenant.duration_since(b.1) < DUREE).map(|b| b.0)
+}
+
+fn a_l_ecran() -> Option<Clic> {
+    recente(BULLE.lock().ok().and_then(|b| *b), Instant::now())
+}
+
+/// La notification affichée est cliquée ou passée : on l'oublie. Rend ce qu'un clic doit ouvrir.
+pub fn bulle_finie() -> Clic {
+    BULLE.lock().ok().and_then(|mut b| b.take()).map_or(Clic::Rien, |b| b.0)
+}
+
+/// La version qui vient d'être installée. L'appelant écarte les jeux, les pleins écrans et les fenêtres ouvertes.
+pub unsafe fn annoncer_nouveautes(principale: HWND) {
+    // Une annonce ne chasse pas une notification qu'on vient de montrer.
+    if a_l_ecran().is_some() {
+        return;
+    }
+    let (nom, v) = (crate::nom::NOM, crate::nouveaute::VERSION);
+    let titre = if anglais() { format!("{nom} is now {v}") } else { format!("{nom} est passé en {v}") };
+    bulle(principale, &titre, tr("Click to see what's new.", "Cliquez pour voir les nouveautés."), crate::make_icon().ok(), Clic::Notes);
+    crate::nouveaute::dites();
+}
+
+/// Une nouvelle version, s'il faut l'annoncer. Mêmes précautions de l'appelant.
 pub unsafe fn annoncer_maj(principale: HWND) {
+    // Avant `a_signaler`, qui la note comme annoncée.
+    if a_l_ecran().is_some() {
+        return;
+    }
     let Some(v) = crate::maj::a_signaler() else { return };
     let nom = crate::nom::NOM;
     let titre = if anglais() { format!("{nom} {v} is available") } else { format!("{nom} {v} est disponible") };
-    bulle(principale, &titre, tr("Click to see what's new and update.", "Cliquez pour voir les nouveautés et mettre à jour."), crate::make_icon().ok());
-    BULLE_MAJ.store(true, Ordering::Relaxed);
+    bulle(principale, &titre, tr("Click to see what's new and update.", "Cliquez pour voir les nouveautés et mettre à jour."), crate::make_icon().ok(), Clic::Maj);
 }
 
 unsafe fn notifier(principale: HWND, texte: &str) {
-    bulle(principale, crate::nom::NOM, texte, None);
+    bulle(principale, crate::nom::NOM, texte, None, Clic::Rien);
 }
 
 /// Une notification Windows partant de l'icône ; `icone` remplace le « i » d'information.
-unsafe fn bulle(principale: HWND, entete: &str, texte: &str, icone: Option<HICON>) {
-    BULLE_MAJ.store(false, Ordering::Relaxed);
+unsafe fn bulle(principale: HWND, entete: &str, texte: &str, icone: Option<HICON>, clic: Clic) {
+    if let Ok(mut b) = BULLE.lock() {
+        *b = Some((clic, Instant::now()));
+    }
     fn copier(vers: &mut [u16], s: &str) {
         let n = vers.len() - 1;
         for (d, c) in vers.iter_mut().zip(s.encode_utf16().take(n)) {
@@ -174,8 +208,9 @@ pub unsafe fn relever(principale: HWND) {
     let texte = FILE.lock().ok().and_then(|mut f| {
         let f = f.get_or_insert_with(Attente::default);
         ramasser(&d, f);
-        // Une bulle à la fois.
-        (!messager::affiche() && !crate::ia::en_cours()).then(|| f.suivant(Instant::now())).flatten()
+        // Une bulle à la fois ; une annonce à l'écran n'est pas remplacée.
+        let annonce = a_l_ecran().is_some_and(|c| c != Clic::Rien);
+        (!messager::affiche() && !crate::ia::en_cours() && !annonce).then(|| f.suivant(Instant::now())).flatten()
     });
     if let Some(t) = texte {
         apporter(principale, &t);
@@ -203,6 +238,14 @@ mod tests {
         let c = br#"{"text":"fini","commande":"C:\\Windows\\System32\\calc.exe","choix":3}"#;
         assert_eq!(lire_json(c).as_deref(), Some("fini"));
         assert_eq!(lire_json(br#"{"text":"ok\nchoix=3\ncommande=calc.exe"}"#).as_deref(), Some("ok choix=3 commande=calc.exe"));
+    }
+
+    #[test]
+    fn une_notification_n_occupe_pas_la_place_pour_toujours() {
+        let t = Instant::now();
+        assert_eq!(recente(Some((Clic::Notes, t)), t + Duration::from_secs(5)), Some(Clic::Notes));
+        assert_eq!(recente(Some((Clic::Maj, t)), t + DUREE), None);
+        assert_eq!(recente(None, t), None);
     }
 
     #[test]

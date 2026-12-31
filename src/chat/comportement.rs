@@ -870,6 +870,14 @@ impl Chat {
         }
     }
 
+    /// Posé ailleurs d'un coup (autre écran) : il oublie sa course, sinon il marcherait contre le bord.
+    pub fn poser_a(&mut self, x: f32, y: f32) {
+        (self.x, self.y) = (x, y);
+        self.poursuite = false;
+        self.force = 0.0;
+        self.entrer_debout();
+    }
+
     pub fn saisir(&mut self, cx: f32, cy: f32) {
         self.etat = Etat::Porte;
         self.anim = None;

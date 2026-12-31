@@ -1,7 +1,9 @@
 // Assistant « mon animal » : à partir d'une photo, préparer les 8 planches de poses et les prompts à donner à
 // l'IA d'images de son choix, puis découper ses 8 résultats en un atlas. Aucune clé, aucun réseau : c'est
 // la personne qui envoie et rapporte les images. L'atlas va dans %APPDATA%\Wonderpane\chat, à part des costumes livrés.
+// Il est fait pour un thème (avec son costume) ou pour tous (`base.atlas`, sans costume) : voir chat::source.
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -53,7 +55,14 @@ const DECORS: [(&str, bool, &str); 7] = [
 
 static MESSAGE: Mutex<String> = Mutex::new(String::new());
 static OCCUPE: AtomicBool = AtomicBool::new(false);
-static PHOTO: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// L'animal de base : sans costume, valable dans tous les thèmes.
+pub const BASE: &str = "base";
+const PHOTOS: [&str; 3] = ["jpg", "jpeg", "png"];
+/// Dans « assistant » : « Sans photo » a été choisi.
+const SANS_PHOTO: &str = "sans-photo";
+/// Dans le dossier d'un choix : sa date est celle du dernier changement de photo.
+const PHOTO_CHANGEE: &str = "photo-changee";
 
 pub fn message() -> String {
     MESSAGE.lock().map(|m| m.clone()).unwrap_or_default()
@@ -65,17 +74,156 @@ fn dire(s: impl Into<String>) {
     }
 }
 
-pub fn photo() -> Option<PathBuf> {
-    PHOTO.lock().ok().and_then(|p| p.clone())
+/// Le choix de l'étape 1 : un thème livré (avec son costume), ou None pour tous les thèmes (sans costume).
+fn cle(choix: Option<usize>) -> &'static str {
+    choix.map_or(BASE, |t| THEMES[t].0)
 }
 
-fn dossier(theme: usize) -> Option<PathBuf> {
-    Some(crate::config::dossier()?.join("assistant").join(THEMES[theme].0))
+fn dossier(choix: Option<usize>) -> Option<PathBuf> {
+    Some(crate::config::dossier()?.join("assistant").join(cle(choix)))
 }
 
-/// L'atlas personnel d'un thème (préféré au costume livré quand il existe).
-pub fn atlas_perso(theme: &str) -> Option<PathBuf> {
-    Some(crate::config::dossier()?.join("chat").join(format!("{theme}.atlas")))
+/// L'atlas personnel d'un thème, ou de base (préféré au chat livré quand il existe).
+pub fn atlas_perso(cle: &str) -> Option<PathBuf> {
+    Some(crate::config::dossier()?.join("chat").join(format!("{cle}.atlas")))
+}
+
+pub fn animal_installe(cle: &str) -> Option<PathBuf> {
+    atlas_perso(cle).filter(|p| p.is_file())
+}
+
+fn photo_dans(d: &Path) -> Option<PathBuf> {
+    PHOTOS.iter().map(|x| d.join(format!("animal.{x}"))).find(|p| p.is_file())
+}
+
+/// La photo à joindre : la dernière choisie ; à défaut, celle d'un dossier préparé par une version d'avant, en
+/// commençant par le dossier du choix en cours. None aussi après « Sans photo ».
+pub fn photo(choix: Option<usize>) -> Option<PathBuf> {
+    photo_de(&crate::config::dossier()?.join("assistant"), cle(choix))
+}
+
+fn photo_de(assistant: &Path, cle: &str) -> Option<PathBuf> {
+    if assistant.join(SANS_PHOTO).is_file() {
+        return None;
+    }
+    photo_dans(assistant).or_else(|| photo_dans(&assistant.join(cle))).or_else(|| THEMES.iter().find_map(|t| photo_dans(&assistant.join(t.0))))
+}
+
+/// La photo choisie depuis la 0.8 (`assistant\animal.*`) : elle seule fait refaire un animal, pas celle qu'une
+/// version d'avant a laissée dans un dossier.
+fn photo_choisie() -> Option<PathBuf> {
+    let d = crate::config::dossier()?.join("assistant");
+    photo_dans(&d).filter(|_| !d.join(SANS_PHOTO).is_file())
+}
+
+/// Les photos restent sur le disque, mais les textes ne les demandent plus.
+pub fn oublier_photo() {
+    let Some(d) = crate::config::dossier().map(|d| d.join("assistant")) else { return };
+    match std::fs::create_dir_all(&d).and_then(|_| std::fs::write(d.join(SANS_PHOTO), "")) {
+        Ok(()) => dire(tr("No photo from now on: “Prepare the folder” again for texts without it.", "Plus de photo : refaites « Préparer le dossier » pour des textes sans elle.")),
+        Err(e) => dire(format!("{} {e}", tr("Failed:", "Échec :"))),
+    }
+}
+
+/// Renomme en « .ancien » (puis « .ancien2 »…) : rien n'est effacé, pas même une ancienne mise de côté.
+fn mettre_de_cote(p: &Path) -> bool {
+    let libre = (1..100)
+        .map(|i| {
+            let mut n = p.as_os_str().to_owned();
+            n.push(if i == 1 { ".ancien".to_string() } else { format!(".ancien{i}") });
+            PathBuf::from(n)
+        })
+        .find(|n| !n.exists());
+    libre.is_some_and(|n| std::fs::rename(p, n).is_ok())
+}
+
+/// Copie la photo dans `d` sous le nom `animal.<ext>`. Une autre photo gardée là, même sous ce nom, est d'abord
+/// mise de côté.
+fn garder_photo(source: &Path, d: &Path) -> std::io::Result<()> {
+    let ext = source.extension().and_then(|x| x.to_str()).map(str::to_lowercase).filter(|x| PHOTOS.contains(&x.as_str()));
+    let cible = d.join(format!("animal.{}", ext.as_deref().unwrap_or("jpg")));
+    let contenu = std::fs::read(source)?;
+    for x in PHOTOS {
+        let autre = d.join(format!("animal.{x}"));
+        // La même photo déjà à sa place reste telle quelle.
+        let la_meme = autre == cible && std::fs::read(&autre).is_ok_and(|a| a == contenu);
+        if autre.is_file() && !la_meme && !mettre_de_cote(&autre) {
+            return Err(std::io::Error::other(tr("the previous photo could not be set aside", "l'ancienne photo n'a pas pu être mise de côté")));
+        }
+    }
+    if !cible.is_file() {
+        std::fs::copy(source, &cible)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- où en est-on
+
+/// Où en est l'animal d'un choix, d'après les fichiers.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Avancement {
+    pub preparee: bool,
+    /// Images dans « resultats ».
+    pub images: usize,
+    pub atlas: bool,
+    pub installe: bool,
+    /// La photo choisie n'est pas celle du dossier préparé : l'étape 2 est à refaire.
+    pub photo_neuve: bool,
+    /// La dernière étape faite : 0 (aucune), 2 (dossier), 3 (images reçues), 4 (découpe) ou 5 (installé).
+    pub faites: u8,
+}
+
+pub fn avancement(choix: Option<usize>) -> Avancement {
+    let Some(d) = dossier(choix) else { return Avancement::default() };
+    examiner(&d, animal_installe(cle(choix)).as_deref(), photo_choisie().as_deref())
+}
+
+/// Une découpe ou une installation plus vieille que les images reçues est à refaire.
+fn faites(preparee: bool, images: usize, recues: Option<SystemTime>, atlas: Option<SystemTime>, installe: Option<SystemTime>) -> u8 {
+    let a_jour = |t: SystemTime| recues.is_none_or(|r| t >= r);
+    if installe.is_some_and(|i| a_jour(i) && atlas.is_none_or(|a| i >= a)) {
+        5
+    } else if atlas.is_some_and(a_jour) {
+        4
+    } else if !preparee {
+        0
+    } else if images == 8 {
+        3
+    } else {
+        2
+    }
+}
+
+fn preparee(d: &Path) -> bool {
+    d.join("prompts.txt").is_file() && d.join("planches").join("pose_8.png").is_file()
+}
+
+fn photo_changee(d: &Path, photo: Option<&Path>) -> bool {
+    let taille = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
+    preparee(d) && photo.is_some_and(|p| photo_dans(d).and_then(|c| taille(&c)) != taille(p))
+}
+
+/// Nouvelle photo : les images reçues et la découpe de l'ancien animal sont mises de côté (« Découper » le referait),
+/// et ce qui est installé ne compte plus comme fait.
+fn ecarter_ancien_animal(d: &Path) -> bool {
+    let (resultats, pret) = (d.join("resultats"), d.join("atlas.pret"));
+    (images(&resultats).unwrap_or_default().is_empty() || mettre_de_cote(&resultats))
+        && (!pret.is_file() || mettre_de_cote(&pret))
+        // Un contenu, pour que la date change à chaque fois.
+        && std::fs::write(d.join(PHOTO_CHANGEE), "x").is_ok()
+}
+
+fn examiner(d: &Path, installe: Option<&Path>, photo: Option<&Path>) -> Avancement {
+    let date = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let images = images(&d.join("resultats")).unwrap_or_default();
+    // Une découpe plus vieille que les images, ou que la photo, est à refaire.
+    let recues = images.iter().filter_map(|p| date(p)).chain(date(&d.join(PHOTO_CHANGEE))).max();
+    let atlas = date(&d.join("atlas.pret"));
+    let installe = installe.and_then(date);
+    let preparee = preparee(d);
+    let photo_neuve = photo_changee(d, photo);
+    let faites = if photo_neuve { 0 } else { faites(preparee, images.len(), recues, atlas, installe) };
+    Avancement { preparee, images: images.len(), atlas: atlas.is_some(), installe: installe.is_some(), photo_neuve, faites }
 }
 
 fn ouvrir(p: &Path) {
@@ -99,8 +247,16 @@ pub fn choisir_photo(parent: HWND) {
     };
     if unsafe { GetOpenFileNameW(&mut o) }.as_bool() {
         let n = chemin.iter().position(|&c| c == 0).unwrap_or(0);
-        if let Ok(mut p) = PHOTO.lock() {
-            *p = Some(PathBuf::from(String::from_utf16_lossy(&chemin[..n])));
+        let choisie = PathBuf::from(String::from_utf16_lossy(&chemin[..n]));
+        let gardee = crate::config::dossier().map(|d| d.join("assistant")).map(|d| std::fs::create_dir_all(&d).and_then(|_| garder_photo(&choisie, &d)));
+        match gardee {
+            Some(Ok(())) => {
+                if let Some(d) = crate::config::dossier() {
+                    let _ = std::fs::remove_file(d.join("assistant").join(SANS_PHOTO));
+                }
+            }
+            Some(Err(e)) => dire(format!("{} {e}", tr("Failed:", "Échec :"))),
+            None => {}
         }
     }
 }
@@ -397,14 +553,17 @@ fn assembler(fichiers: &[PathBuf], origine: &[Pose]) -> std::result::Result<Vec<
     Ok(poses)
 }
 
-/// Les 8 résultats : nommés 1 à 8, sinon pris dans l'ordre de leur enregistrement.
-fn resultats(d: &Path) -> std::result::Result<Vec<PathBuf>, String> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(d)
-        .map_err(|e| e.to_string())?
+fn images(d: &Path) -> std::io::Result<Vec<PathBuf>> {
+    Ok(std::fs::read_dir(d)?
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|x| x.to_str()).is_some_and(|x| ["jpg", "jpeg", "png", "webp"].contains(&x.to_lowercase().as_str())))
-        .collect();
+        .collect())
+}
+
+/// Les 8 résultats : nommés 1 à 8, sinon pris dans l'ordre de leur enregistrement.
+fn resultats(d: &Path) -> std::result::Result<Vec<PathBuf>, String> {
+    let mut v = images(d).map_err(|e| e.to_string())?;
     if v.len() != 8 {
         return Err(format!("{} ({})", tr("8 pictures are needed in “resultats”; found", "il faut 8 images dans « resultats » ; trouvées"), v.len()));
     }
@@ -449,40 +608,56 @@ fn atlas_origine() -> std::result::Result<Vec<Pose>, String> {
 
 // ---------------------------------------------------------------- les étapes
 
-fn prompts(theme: usize, photo: bool) -> String {
-    let c = COSTUMES[theme];
-    let animal = if photo { "The second attached picture is a photo of my pet: the animal must be this one (same species, fur colours, markings and eyes). " } else { "Keep the same animal. " };
+fn prompts(choix: Option<usize>, photo: bool) -> String {
+    let animal = if photo {
+        "The second attached picture is a photo of my pet: the animal must be this one (same species, fur colours, markings and eyes). "
+    } else if choix.is_some() {
+        "Keep the same animal. "
+    } else {
+        tr(
+            "The animal must be this one: [describe your pet: species, breed, fur colours, markings, eyes]. ",
+            "The animal must be this one: [décrivez votre animal : espèce, race, couleurs du pelage, marques, yeux]. ",
+        )
+    };
+    let (dessin, suite) = match choix {
+        Some(t) => (format!("with a full {}, fully integrated into the body, not stickers", COSTUMES[t]), "same costume"),
+        None => ("with my pet in place of the drawn animal, with no costume, no clothes and no accessories".into(), "still no costume"),
+    };
+    let prompt1 = format!("Create an image: the first attached picture is a sprite sheet (4 columns x 2 rows, 8 poses). {animal}Redraw the sprite sheet {dessin}. Keep the same 8 poses in the same places, same size, same facing direction, same soft painted sprite style. Flat solid magenta background (#FF00FF), no magenta or pink on the animal or costume, no shadows on the ground, no text, animals not touching each other.");
+    let prompt2 = format!("Create an image: same animal, {suite}, applied to this next sprite sheet. Keep the 8 poses, positions, size and facing direction, flat magenta background, no text.");
+    let crochets = if photo || choix.is_some() { "" } else { tr(" (first replace the text in [brackets])", " (remplacer d'abord le texte entre [crochets])") };
+    let p = if photo { tr(" and the photo", " et la photo") } else { "" };
+    let pour = match choix {
+        Some(t) => format!("{} {}", tr("theme", "thème"), crate::langue::nom(THEMES[t].1)),
+        None => tr("all themes, no costume", "tous les thèmes, sans costume").into(),
+    };
     if crate::langue::anglais() {
         return format!(
-            "MY PET, theme {nom}\r\n\
+            "MY PET, {pour}\r\n\
             =====================\r\n\
             1. Open an AI that edits pictures (one single chat for the 8 sheets).\r\n\
-            2. Attach planches\\pose_1.png{p}, paste PROMPT 1, send.\r\n\
+            2. Attach planches\\pose_1.png{p}, paste PROMPT 1{crochets}, send.\r\n\
             3. For sheets 2 to 8: attach the sheet, paste PROMPT 2, send.\r\n\
             4. Save the 8 results in “resultats”, named 1.png to 8.png (or in the order 1 to 8).\r\n\
-            5. In the program, Companion settings: “Cut out”, check the preview, then “Install”.\r\n\r\n\
+            5. In the program, Companion settings, “My pet”: step 4 “Cut out”, check the preview, then step 5 “Install”.\r\n\r\n\
             PROMPT 1\r\n\
-            Create an image: the first attached picture is a sprite sheet (4 columns x 2 rows, 8 poses). {animal}Redraw the sprite sheet with a full {c}, fully integrated into the body, not stickers. Keep the same 8 poses in the same places, same size, same facing direction, same soft painted sprite style. Flat solid magenta background (#FF00FF), no magenta or pink on the animal or costume, no shadows on the ground, no text, animals not touching each other.\r\n\r\n\
+            {prompt1}\r\n\r\n\
             PROMPT 2\r\n\
-            Create an image: same animal, same costume, applied to this next sprite sheet. Keep the 8 poses, positions, size and facing direction, flat magenta background, no text.\r\n",
-            nom = crate::langue::nom(THEMES[theme].1),
-            p = if photo { " and the photo" } else { "" },
+            {prompt2}\r\n"
         );
     }
     format!(
-        "MON ANIMAL, thème {nom}\r\n\
+        "MON ANIMAL, {pour}\r\n\
         =====================\r\n\
         1. Ouvrir une IA qui retouche des images (une seule discussion pour les 8 planches).\r\n\
-        2. Joindre planches\\pose_1.png{p}, coller le PROMPT 1, envoyer.\r\n\
+        2. Joindre planches\\pose_1.png{p}, coller le PROMPT 1{crochets}, envoyer.\r\n\
         3. Pour les planches 2 à 8 : joindre la planche, coller le PROMPT 2, envoyer.\r\n\
         4. Enregistrer les 8 résultats dans « resultats », nommés 1.png à 8.png (ou dans l'ordre 1 à 8).\r\n\
-        5. Dans le programme, onglet Assistant : « Découper », regarder l'aperçu, puis « Installer ».\r\n\r\n\
+        5. Dans le programme, réglages « Mon compagnon », « Mon animal » : étape 4 « Découper », regarder l'aperçu, puis étape 5 « Installer ».\r\n\r\n\
         PROMPT 1\r\n\
-        Create an image: the first attached picture is a sprite sheet (4 columns x 2 rows, 8 poses). {animal}Redraw the sprite sheet with a full {c}, fully integrated into the body, not stickers. Keep the same 8 poses in the same places, same size, same facing direction, same soft painted sprite style. Flat solid magenta background (#FF00FF), no magenta or pink on the animal or costume, no shadows on the ground, no text, animals not touching each other.\r\n\r\n\
+        {prompt1}\r\n\r\n\
         PROMPT 2\r\n\
-        Create an image: same animal, same costume, applied to this next sprite sheet. Keep the 8 poses, positions, size and facing direction, flat magenta background, no text.\r\n",
-        nom = crate::langue::nom(THEMES[theme].1),
-        p = if photo { tr(" and the photo", " et la photo") } else { "" },
+        {prompt2}\r\n"
     )
 }
 
@@ -512,11 +687,18 @@ fn decors() -> impl Iterator<Item = (&'static str, bool, &'static str)> {
     DECORS.into_iter().filter(|d| cfg!(feature = "perso") || !["suivi", "actions"].contains(&d.0))
 }
 
-/// Étape 1 : le dossier avec les planches, la photo et les prompts.
-pub fn preparer(theme: usize) {
-    let faire = || -> std::result::Result<PathBuf, String> {
-        let d = dossier(theme).ok_or(tr("no settings folder", "pas de dossier de réglages"))?;
+/// Étape 2 : le dossier avec les planches, la photo et les prompts. `affiche` : le thème des décors sans choix.
+pub fn preparer(choix: Option<usize>, affiche: usize) {
+    let mut ecarte = false;
+    let mut faire = || -> std::result::Result<PathBuf, String> {
+        let d = dossier(choix).ok_or(tr("no settings folder", "pas de dossier de réglages"))?;
         let e = |x: std::io::Error| x.to_string();
+        if photo_changee(&d, photo_choisie().as_deref()) {
+            if !ecarter_ancien_animal(&d) {
+                return Err(tr("close the “resultats” folder, then try again", "fermez le dossier « resultats », puis réessayez").into());
+            }
+            ecarte = true;
+        }
         for s in ["planches", "resultats", "reference"] {
             std::fs::create_dir_all(d.join(s)).map_err(e)?;
         }
@@ -525,10 +707,13 @@ pub fn preparer(theme: usize) {
             let f = d.join("planches").join(format!("pose_{}.png", i + 1));
             png(&f, CASE_L * 4, CASE_H * 2, &planche(rang)).map_err(|x| x.to_string())?;
         }
-        let photo = photo();
-        if let Some(p) = &photo {
-            let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("jpg").to_lowercase();
-            std::fs::copy(p, d.join(format!("animal.{ext}"))).map_err(e)?;
+        let photo = photo(choix);
+        match &photo {
+            Some(p) => garder_photo(p, &d).map_err(e)?,
+            // « Sans photo » : ne pas en laisser une à joindre par erreur.
+            None => PHOTOS.iter().map(|x| d.join(format!("animal.{x}"))).filter(|p| p.is_file()).for_each(|p| {
+                mettre_de_cote(&p);
+            }),
         }
         // Les images livrées servent de modèle de disposition.
         for (page, reference, _) in decors() {
@@ -537,13 +722,17 @@ pub fn preparer(theme: usize) {
                 let _ = std::fs::copy(source, d.join("reference").join(format!("{page}.jpeg")));
             }
         }
-        std::fs::write(d.join("prompts.txt"), format!("\u{feff}{}", prompts(theme, photo.is_some()))).map_err(e)?;
-        std::fs::write(d.join("decors.txt"), format!("\u{feff}{}", prompts_decors(theme))).map_err(e)?;
+        std::fs::write(d.join("prompts.txt"), format!("\u{feff}{}", prompts(choix, photo.is_some()))).map_err(e)?;
+        std::fs::write(d.join("decors.txt"), format!("\u{feff}{}", prompts_decors(choix.unwrap_or(affiche)))).map_err(e)?;
         Ok(d)
     };
     match faire() {
         Ok(d) => {
-            dire(tr("Folder ready: follow prompts.txt, then drop in the 8 results.", "Dossier prêt : suivre prompts.txt, puis déposer les 8 résultats."));
+            dire(if ecarte {
+                tr("New photo: the old pictures are set aside (“.ancien”). Follow prompts.txt, then drop in the 8 new results.", "Nouvelle photo : les anciennes images sont mises de côté (« .ancien »). Suivre prompts.txt, puis déposer les 8 nouveaux résultats.")
+            } else {
+                tr("Folder ready: follow prompts.txt, then drop in the 8 results.", "Dossier prêt : suivre prompts.txt, puis déposer les 8 résultats.")
+            });
             ouvrir(&d);
             ouvrir(&d.join("prompts.txt"));
         }
@@ -551,15 +740,23 @@ pub fn preparer(theme: usize) {
     }
 }
 
-pub fn ouvrir_dossier(theme: usize, fichier: &str) {
-    match dossier(theme).map(|d| d.join(fichier)).filter(|p| p.exists()) {
+pub fn ouvrir_dossier(choix: Option<usize>, fichier: &str) {
+    match dossier(choix).map(|d| d.join(fichier)).filter(|p| p.exists()) {
         Some(p) => ouvrir(&p),
         None => dire(tr("First: “Prepare the folder”.", "D'abord : « Préparer le dossier ».")),
     }
 }
 
-/// Étape 2, dans un fil à part : découper et montrer l'aperçu.
-pub fn lancer_decoupe(theme: usize) {
+/// Les prompts des décors ; sans thème choisi, ceux du thème affiché en ce moment.
+pub fn ouvrir_decors(choix: Option<usize>, affiche: usize) {
+    if let (None, Some(f)) = (choix, dossier(choix).map(|d| d.join("decors.txt")).filter(|p| p.is_file())) {
+        let _ = std::fs::write(f, format!("\u{feff}{}", prompts_decors(affiche)));
+    }
+    ouvrir_dossier(choix, "decors.txt");
+}
+
+/// Étape 4, dans un fil à part : découper et montrer l'aperçu.
+pub fn lancer_decoupe(choix: Option<usize>) {
     if OCCUPE.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -569,7 +766,7 @@ pub fn lancer_decoupe(theme: usize) {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
         let faire = || -> std::result::Result<PathBuf, String> {
-            let d = dossier(theme).ok_or(tr("no settings folder", "pas de dossier de réglages"))?;
+            let d = dossier(choix).ok_or(tr("no settings folder", "pas de dossier de réglages"))?;
             let poses = assembler(&resultats(&d.join("resultats"))?, &atlas_origine()?)?;
             std::fs::write(d.join("atlas.pret"), ecrire_atlas(&poses)).map_err(|e| e.to_string())?;
             let image = d.join("apercu.png");
@@ -587,31 +784,56 @@ pub fn lancer_decoupe(theme: usize) {
     });
 }
 
-/// Étape 3 : l'atlas devient le chat du thème.
-pub fn installer(theme: usize) {
+/// Étape 5 : l'atlas devient le chat du thème, ou de tous les thèmes.
+pub fn installer(choix: Option<usize>) {
     let faire = || -> Option<()> {
-        let pret = dossier(theme)?.join("atlas.pret");
-        let cible = atlas_perso(THEMES[theme].0)?;
+        let pret = dossier(choix)?.join("atlas.pret");
+        let cible = atlas_perso(cle(choix))?;
         std::fs::create_dir_all(cible.parent()?).ok()?;
         std::fs::copy(pret, cible).ok()?;
         Some(())
     };
     if faire().is_some() {
         crate::chat::recharger();
-        dire(tr("Installed: your pet replaces this theme's cat (theme costume ticked).", "Installé : votre animal remplace le chat de ce thème (tenue du thème cochée)."));
+        dire(match choix {
+            Some(_) => tr("Installed: your pet replaces this theme's cat (with “Theme outfit” ticked).", "Installé : votre animal remplace le chat de ce thème (avec « Tenue du thème » cochée)."),
+            None => tr("Installed: your pet replaces the cat in every theme.", "Installé : votre animal remplace le chat dans tous les thèmes."),
+        });
     } else {
         dire(tr("Nothing to install: cut out the pictures first.", "Rien à installer : faire d'abord la découpe."));
     }
 }
 
-/// Retour au chat livré (le fichier est mis de côté, pas effacé).
-pub fn retirer(theme: usize) {
-    let ok = atlas_perso(THEMES[theme].0).is_some_and(|p| std::fs::rename(&p, p.with_extension("atlas.ancien")).is_ok());
-    if ok {
+fn copier_en_base(source: &Path, base: &Path) -> bool {
+    source.is_file() && (!base.is_file() || mettre_de_cote(base)) && std::fs::copy(source, base).is_ok()
+}
+
+/// L'animal fait pour un thème devient aussi l'animal de base (avec ce costume).
+pub fn utiliser_partout(theme: usize) {
+    if atlas_perso(THEMES[theme].0).zip(atlas_perso(BASE)).is_some_and(|(s, b)| copier_en_base(&s, &b)) {
         crate::chat::recharger();
-        dire(tr("Removed: the supplied cat is back.", "Retiré : le chat livré revient."));
+        dire(tr("Done: this pet now shows in every theme.", "Fait : cet animal apparaît maintenant dans tous les thèmes."));
     } else {
-        dire(tr("No pet installed for this theme.", "Pas d'animal installé pour ce thème."));
+        dire(tr("This pet could not be copied.", "Cet animal n'a pas pu être copié."));
+    }
+}
+
+/// Vrai si l'animal de base est déjà celui de ce thème (la copie garde taille et date).
+pub fn deja_partout(theme: usize) -> bool {
+    let trace = |cle: &str| animal_installe(cle).and_then(|p| std::fs::metadata(p).ok()).map(|m| (m.len(), m.modified().ok()));
+    trace(BASE).is_some_and(|b| trace(THEMES[theme].0) == Some(b))
+}
+
+/// Retour au chat d'avant pour le choix en cours (le fichier est mis de côté, pas effacé).
+pub fn retirer(choix: Option<usize>) {
+    if atlas_perso(cle(choix)).is_some_and(|p| mettre_de_cote(&p)) {
+        crate::chat::recharger();
+        dire(match choix {
+            Some(_) if animal_installe(BASE).is_some() => tr("Removed: your base pet is back for this theme.", "Retiré : votre animal de base revient pour ce thème."),
+            _ => tr("Removed: the supplied cat is back.", "Retiré : le chat livré revient."),
+        });
+    } else {
+        dire(tr("No pet installed here.", "Pas d'animal installé ici."));
     }
 }
 
@@ -634,6 +856,122 @@ mod tests {
         }
         let relu = lire_atlas(&ecrire_atlas(&[vec![poses[0].clone(); 64]].concat())).expect("atlas");
         assert_eq!((relu.len(), relu[63].l), (64, poses[0].l));
+    }
+
+    #[test]
+    fn etapes_d_apres_les_fichiers() {
+        let t = |s| Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s));
+        assert_eq!(faites(false, 0, None, None, None), 0);
+        assert_eq!(faites(true, 0, None, None, None), 2);
+        assert_eq!(faites(true, 7, t(10), None, None), 2);
+        assert_eq!(faites(true, 8, t(10), None, None), 3);
+        assert_eq!(faites(true, 8, t(10), t(20), None), 4);
+        assert_eq!(faites(true, 8, t(10), t(20), t(20)), 5);
+        // De nouvelles images : la découpe est à refaire, même avec un animal installé.
+        assert_eq!(faites(true, 8, t(30), t(20), t(20)), 3);
+        assert_eq!(faites(true, 3, t(30), t(20), t(20)), 2);
+        // Une nouvelle découpe reste à installer.
+        assert_eq!(faites(true, 8, t(30), t(40), t(20)), 4);
+        // Installé par une version d'avant, ou copié pour tous les thèmes, sans dossier.
+        assert_eq!(faites(false, 0, None, None, t(20)), 5);
+    }
+
+    #[test]
+    fn dossier_photo_et_mise_de_cote() {
+        let d = std::env::temp_dir().join(format!("wp-assistant-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("planches")).unwrap();
+        std::fs::create_dir_all(d.join("resultats")).unwrap();
+        assert_eq!(examiner(&d, None, None), Avancement::default());
+        std::fs::write(d.join("prompts.txt"), "x").unwrap();
+        std::fs::write(d.join("planches").join("pose_8.png"), "x").unwrap();
+        assert_eq!(examiner(&d, None, None).faites, 2);
+        // Une photo choisie après la préparation : étape 2 à refaire, jusqu'à ce qu'elle soit dans le dossier.
+        let photo = d.join("Ma photo.PNG");
+        std::fs::write(&photo, "photo").unwrap();
+        std::fs::write(d.join("animal.jpg"), "ancienne").unwrap();
+        assert_eq!(examiner(&d, None, Some(&photo)).faites, 0);
+        garder_photo(&photo, &d).unwrap();
+        assert_eq!(photo_dans(&d), Some(d.join("animal.png")));
+        assert!(d.join("animal.jpg.ancien").is_file() && examiner(&d, None, Some(&photo)).faites == 2);
+        for i in 1..=8 {
+            std::fs::write(d.join("resultats").join(format!("{i}.png")), "x").unwrap();
+        }
+        let a = examiner(&d, None, None);
+        assert_eq!((a.images, a.faites, a.atlas, a.installe), (8, 3, false, false));
+        // La copie pour tous les thèmes ne perd ni l'ancien animal de base ni la mise de côté d'avant.
+        let (theme, base) = (d.join("encre.atlas"), d.join("base.atlas"));
+        assert!(!copier_en_base(&theme, &base));
+        for (i, texte) in ["un", "deux", "trois"].into_iter().enumerate() {
+            std::fs::write(&theme, texte).unwrap();
+            assert!(copier_en_base(&theme, &base), "{i}");
+        }
+        let lu = |n: &str| std::fs::read_to_string(d.join(n)).unwrap();
+        assert_eq!([lu("base.atlas"), lu("base.atlas.ancien"), lu("base.atlas.ancien2"), lu("encre.atlas")], ["trois", "un", "deux", "trois"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn nouvelle_photo_apres_coup() {
+        let d = std::env::temp_dir().join(format!("wp-photo-{}", std::process::id()));
+        for n in ["planches", "resultats", "encre"] {
+            std::fs::create_dir_all(d.join(n)).unwrap();
+        }
+        let ecrire = |n: &str, texte: &str| std::fs::write(d.join(n), texte).unwrap();
+        // La photo choisie, sinon celle du dossier du choix, sinon d'un autre thème ; rien après « Sans photo ».
+        ecrire("encre/animal.jpg", "d'avant");
+        assert_eq!(photo_de(&d, "base"), Some(d.join("encre").join("animal.jpg")));
+        std::fs::create_dir_all(d.join("base")).unwrap();
+        ecrire("base/animal.png", "base");
+        assert_eq!(photo_de(&d, "base"), Some(d.join("base").join("animal.png")));
+        ecrire("animal.jpg", "photo");
+        assert_eq!(photo_de(&d, "base"), Some(d.join("animal.jpg")));
+        ecrire(SANS_PHOTO, "");
+        assert_eq!(photo_de(&d, "base"), None);
+        // Un animal fait et installé, avec la photo du dossier.
+        ecrire("prompts.txt", "x");
+        ecrire("planches/pose_8.png", "x");
+        garder_photo(&d.join("animal.jpg"), &d.join("encre")).unwrap();
+        assert!(d.join("encre").join("animal.jpg.ancien").is_file());
+        let dossier = d.join("encre");
+        std::fs::create_dir_all(dossier.join("planches")).unwrap();
+        std::fs::create_dir_all(dossier.join("resultats")).unwrap();
+        ecrire("encre/prompts.txt", "x");
+        ecrire("encre/planches/pose_8.png", "x");
+        for i in 1..=8 {
+            ecrire(&format!("encre/resultats/{i}.png"), "x");
+        }
+        ecrire("encre/atlas.pret", "a");
+        ecrire("installe.atlas", "a");
+        let installe = d.join("installe.atlas");
+        let a = examiner(&dossier, Some(&installe), Some(&d.join("animal.jpg")));
+        assert_eq!((a.faites, a.photo_neuve), (5, false));
+        // Une autre photo : signalé, même avec l'animal installé et les 8 images là.
+        ecrire("animal.jpg", "un autre animal");
+        let a = examiner(&dossier, Some(&installe), Some(&d.join("animal.jpg")));
+        assert_eq!((a.faites, a.photo_neuve), (0, true));
+        // Sans photo choisie depuis la 0.8, rien n'est signalé.
+        assert_eq!(examiner(&dossier, Some(&installe), None).faites, 5);
+        // Étape 2 refaite : l'ancien animal est de côté, rien à découper, et l'installé ne compte plus.
+        let hier = SystemTime::now() - std::time::Duration::from_secs(86_400);
+        std::fs::File::options().write(true).open(&installe).unwrap().set_modified(hier).unwrap();
+        assert!(ecarter_ancien_animal(&dossier));
+        std::fs::create_dir_all(dossier.join("resultats")).unwrap();
+        garder_photo(&d.join("animal.jpg"), &dossier).unwrap();
+        assert!(dossier.join("resultats.ancien").join("8.png").is_file() && dossier.join("atlas.pret.ancien").is_file());
+        assert_eq!(std::fs::read_to_string(dossier.join("animal.jpg.ancien2")).unwrap(), "photo");
+        let a = examiner(&dossier, Some(&installe), Some(&d.join("animal.jpg")));
+        assert_eq!((a.faites, a.photo_neuve, a.images, a.atlas), (2, false, 0, false));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn prompts_avec_ou_sans_costume() {
+        let base = prompts(None, true);
+        assert!(COSTUMES.iter().all(|c| !base.contains(c)) && base.contains("no costume") && !base.contains('['), "{base}");
+        assert!(prompts(None, false).contains('['));
+        for (t, costume) in COSTUMES.iter().enumerate() {
+            assert!(prompts(Some(t), true).contains(costume));
+        }
     }
 
     /// Essai sur de vraies planches (lecture seule) :
