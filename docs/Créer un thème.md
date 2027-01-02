@@ -14,7 +14,7 @@ Vérifier une page sans toucher au bureau :
 (le thème est alors cherché dans `<dossier d'essai>\themes\`).
 
 ## Partager un thème
-Compresser le dossier en `.zip`. La personne qui le reçoit clique sur « Importer un thème (.zip) ».
+Compresser le dossier en `.zip`. La personne qui le reçoit clique sur « Importer un thème (.zip) ». Pour un thème déjà dans la liste : « Exporter ce thème (.zip) », sous les vignettes, retire au passage les métadonnées des images (lieu, appareil, dates). « Supprimer ce thème… » met son dossier à la corbeille (jamais un thème fourni).
 
 Sont refusés : tout autre fichier que des images (`.jpeg`, `.jpg`, `.png`, `.webp`) et `theme.toml` ; les chemins qui sortent du dossier, les dossiers imbriqués, les liens, les zips chiffrés ; les noms avec des caractères spéciaux ; plus de 40 fichiers, 60 Mo en tout, 15 Mo, 8192 pixels de côté ou 40 millions de pixels par image ; les zips au format zip64. Un import ne remplace jamais un thème existant.
 
@@ -32,7 +32,8 @@ Pour partager, choisir des images que l'on a le droit de diffuser et l'écrire d
 | `nom`, `nom_fr` | nom en anglais, et en français |
 | `phrase`, `phrase_fr` | une phrase sous le nom, 60 caractères au plus |
 | `auteur`, `licence` | affichés à l'import |
-| `style` | style du graphe (option Obsidian), 0 à 5 |
+| `style` | style du graphe (option Obsidian), 0 à 5. Absent : points et liens simples, aux couleurs du thème |
+| `cadrans_dessines` | `true` : l'image de Performances n'a pas de cadrans, le programme les dessine par-dessus. Absent : ceux de l'image servent. Demande `version_min = "0.9.0"` |
 | `chat` | costume du compagnon repris d'un thème livré : `astrolabe`, `bokeh`, `cortex`, `encre`, `steampunk`, `topographie` |
 | `[couleurs]` | `titre`, `texte`, `texte_doux`, `bordure`, `carte` en `#rrggbb` |
 | `[images]` | nom du fichier de chaque page ; sinon `<page>.jpeg`, `.jpg`, `.png` ou `.webp` |
@@ -41,9 +42,24 @@ Pour partager, choisir des images que l'on a le droit de diffuser et l'écrire d
 
 Les zones sont en fractions de l'image : `[x, y]` pour un centre, `[gauche, haut, droite, bas]` pour un cadre ; le `rayon` est compté sur la largeur. Sans zones, les panneaux gardent leur place par défaut et le programme dessine lui-même le disque.
 
-La page Performances a des cadrans à place fixe : partir de l'image d'un thème livré et la faire rhabiller (voir ci-dessous).
+La page Performances a des cadrans à place fixe : partir de l'image d'un thème livré et la faire rhabiller (voir ci-dessous), ou écrire `cadrans_dessines = true` au-dessus de `[couleurs]` et laisser le programme les dessiner. Dessinés par lui, ils prennent les couleurs du thème (fond `carte`, chiffres `texte`, cerclage `bordure`), sauf si `titre`, `texte` ou `texte_doux` se lisent mal sur `carte` : ils restent alors crème.
 
 ## Textes pour une IA d'images
+Ils font dessiner les cadres et le tourne-disque dans l'image ; il faut ensuite noter leurs places dans `[zones]`.
+
+Places par défaut, sans `[zones]`, en % de la largeur et de la hauteur :
+
+| Page | Rond ou cadre de gauche | Panneau de droite |
+|---|---|---|
+| Ciel | centre 39 / 50, diamètre 47 % de la largeur | 69 à 95 / 5 à 86 |
+| Musique | centre 35 / 52, diamètre 39 % de la largeur | 64 à 94 / 29 à 75 |
+| Atelier | 4 à 67 / 5 à 93 | 69 à 96 / 5 à 93 |
+| Horloge (image à elle, ou Ciel sans zones) | 21 à 79 / 10 à 90 | |
+| Cerveau | centre 50 / 50, diamètre 51 % de la largeur | |
+| Performances | trois cadrans, centres 34, 50 et 65 / 26, diamètre 13 % de la largeur ; courbes 29 à 71 / 44 à 61 | 30 à 70 / 69 à 84 (en bas) |
+
+Luminosité des thèmes livrés : 20 % en moyenne, 12 % sous les textes.
+
 Remplacer `{AMBIANCE}` par la sienne, par exemple : *an underwater lagoon at night, coral, soft turquoise light*.
 
 **ciel.jpeg**

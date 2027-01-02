@@ -12,6 +12,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::commun;
 use crate::creation;
+use crate::lutins::{Bout, Cercle, Etape, Lutins};
 
 pub const TRANSITION_DUR: f32 = 1.15;
 const IDENTITY: Matrix3x2 = Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 };
@@ -118,6 +119,22 @@ pub fn apply_style_preset(c: &mut Cfg, style: usize) {
     }
 }
 
+/// Le style qui va avec un thème, et sans les fonds dessinés si ce thème a son image.
+pub fn suivre_theme(c: &mut Cfg, t: &crate::themes::Theme) {
+    if t.neutre {
+        // Points lumineux et liens fins, sans aigrettes ni anneaux ; les couleurs viennent de `Graph::suivre_theme`.
+        preset(c, 0);
+        c.speed = 0;
+        // Ni nébuleuse : elle garderait les couleurs des groupes de notes.
+        c.elems &= !(1 << 0 | 1 << 6 | 1 << 8);
+    } else {
+        apply_style_preset(c, t.style);
+    }
+    if t.image("cerveau").is_some() {
+        c.elems &= !(1 << 3 | 1 << 4 | 1 << 5 | 1 << 7);
+    }
+}
+
 fn preset(c: &mut Cfg, style: usize) {
     c.style = style.min(5);
     c.mix_nodes = 0;
@@ -171,15 +188,19 @@ fn preset(c: &mut Cfg, style: usize) {
 
 // ---------------------------------------------------------------- données
 
+#[derive(Clone)]
 pub struct Node {
     x: f32,
     y: f32,
     r: f32,
+    /// Couleur montrée, et celle du groupe de notes.
     c: [f32; 3],
+    groupe: [f32; 3],
     hub: bool,
     ph: f32,
 }
 
+#[derive(Clone)]
 pub struct Graph {
     w: f32,
     h: f32,
@@ -207,7 +228,7 @@ pub fn parse(s: &str) -> Graph {
         let r = nx();
         let c = [nx() / 255.0, nx() / 255.0, nx() / 255.0];
         let hub = nx() > 0.5;
-        nodes.push(Node { x, y, r: r * 1.5, c, hub, ph: i as f32 * 1.713 });
+        nodes.push(Node { x, y, r: r * 1.5, c, groupe: c, hub, ph: i as f32 * 1.713 });
     }
     let mut edges = Vec::with_capacity(m);
     let mut adj = vec![Vec::new(); n];
@@ -218,7 +239,29 @@ pub fn parse(s: &str) -> Graph {
         adj[a].push(b);
         adj[b].push(a);
     }
-    Graph { w, h, nodes, edges, adj }
+    let mut g = Graph { w, h, nodes, edges, adj };
+    g.suivre_theme();
+    g
+}
+
+impl Graph {
+    /// Un thème créé donne aussi ses couleurs au graphe.
+    pub fn suivre_theme(&mut self) {
+        let t = commun::courant();
+        self.accorder(t.neutre.then_some(t.couleurs));
+    }
+
+    /// Aux couleurs d'un thème (titre, texte, texte doux, bordure), une par groupe de notes ; None : celles des groupes.
+    fn accorder(&mut self, couleurs: Option<[u32; 5]>) {
+        let mut groupes: Vec<[f32; 3]> = Vec::new();
+        for n in &mut self.nodes {
+            let rang = groupes.iter().position(|&g| g == n.groupe).unwrap_or_else(|| {
+                groupes.push(n.groupe);
+                groupes.len() - 1
+            });
+            n.c = couleurs.map_or(n.groupe, |c| [16, 8, 0].map(|d| (c[[0, 3, 2, 1][rang % 4]] >> d & 255) as f32 / 255.0));
+        }
+    }
 }
 
 fn rnd(s: &mut u32) -> u32 {
@@ -294,29 +337,62 @@ struct BurstPulse {
 pub struct Target {
     pub rt: ID2D1RenderTarget,
     gear: ID2D1PathGeometry,
-    decor: std::cell::OnceCell<Option<ID2D1Bitmap>>, // chargé au premier usage
+    /// L'image du thème, à charger (None) ou absente (Some(None)). Rendue une fois `fond` composé, sauf si le panorama peut changer.
+    decor: std::cell::RefCell<Option<Option<ID2D1Bitmap>>>,
+    /// Dégradé et décor en une seule image, avec le cadre et le style qu'elle montre.
+    fond: std::cell::RefCell<Option<(ID2D1Bitmap, CleFond)>>,
     bg: [ID2D1RadialGradientBrush; 6],
     vig: ID2D1RadialGradientBrush,
     bokeh_astro: [ID2D1RadialGradientBrush; 3],
     bokeh_bio: [ID2D1RadialGradientBrush; 3],
     bokeh_lens: [ID2D1RadialGradientBrush; 4],
-    glow_star: Vec<ID2D1RadialGradientBrush>,
-    glow_soma: Vec<ID2D1RadialGradientBrush>,
-    glow_lens: Vec<ID2D1RadialGradientBrush>,
-    spindle: Vec<ID2D1RadialGradientBrush>,
-    halo: Vec<Option<ID2D1RadialGradientBrush>>,
-    edge_astro: Vec<ID2D1LinearGradientBrush>,
-    trail_grad: ID2D1LinearGradientBrush,
-    gold_grad: ID2D1LinearGradientBrush,
-    fringe_warm: ID2D1RadialGradientBrush,
-    fringe_cool: ID2D1RadialGradientBrush,
+    /// Tout ce qui bouge par centaines (nœuds, liens, impulsions), dessiné par lots.
+    formes: std::cell::RefCell<Formes>,
     heptagon: ID2D1PathGeometry,
-    astro_dash: ID2D1StrokeStyle,
-    topo_dash: ID2D1StrokeStyle,
-    round_stroke: ID2D1StrokeStyle,
     solid: ID2D1SolidColorBrush,
     back: Option<ID2D1Bitmap>,
 }
+
+/// La planche ne porte que ce que le style dessine : elle est refaite quand sa clé change.
+struct Formes {
+    lutins: Lutins,
+    /// Rang de la couleur de chaque nœud : ses halos se suivent dans `lutins.halos`, à partir de HALOS_COMMUNS.
+    teintes: Vec<usize>,
+    cle: Cle,
+}
+
+/// Cadre du décor (gauche, haut, largeur, hauteur) et style.
+type CleFond = ([f32; 4], usize);
+
+/// Styles des nœuds et des impulsions, taille des nœuds, échelle de l'écran.
+type Cle = (usize, usize, usize, f32);
+
+fn cle(app: &Sim, rs: f32) -> Cle {
+    (app.cfg.nodes_style(), app.cfg.pulses_style(), app.cfg.size, rs)
+}
+
+/// Rangs dans `Lutins::halos` : les quatre diaphragmes, les deux franges, puis cinq halos par couleur de nœud.
+const FRANGE_CHAUDE: usize = 4;
+const FRANGE_FROIDE: usize = 5;
+const HALOS_COMMUNS: usize = 6;
+const ETOILE: usize = 0;
+const SOMA: usize = 1;
+const LENTILLE: usize = 2;
+const FUSEAU: usize = 3;
+const HALO: usize = 4;
+const HALOS_PAR_COULEUR: usize = 5;
+/// Rangs dans `Lutins::barres`. Un lien fondu : deux moitiés blanches, teintées de la couleur de leur nœud.
+const LIEN: usize = 0;
+const LIEN_HUB: usize = 1;
+const TRAINEE: usize = 2;
+const TRAINEE_OR: usize = 3;
+/// Rangs des bandes de tirets : liens topographiques, méridiens de l'astrolabe.
+const BANDE_TOPO: usize = 0;
+const BANDE_ASTRO: usize = 1;
+/// Motifs des tirets (plein, vide…), en multiples de l'épaisseur.
+const TIRETS_ASTRO: [f32; 4] = [6.5, 4.0, 1.4, 4.0];
+const TIRETS_TOPO: [f32; 2] = [10.0, 5.5];
+
 struct Pulse {
     a: usize,
     b: usize,
@@ -488,22 +564,10 @@ fn wind_at(mid_x: f32, t: f32, rs: f32) -> f32 {
     (11.0 * wave * gust) * rs
 }
 
-thread_local! {
-    /// Les dégradés identiques (même couleur de nœud) sont partagés : chacun prend de la mémoire graphique.
-    /// Vidé à chaque création de cible, à laquelle ils appartiennent.
-    static DEGRADES: std::cell::RefCell<std::collections::HashMap<Vec<u32>, ID2D1GradientStopCollection>> = Default::default();
-}
-
 unsafe fn degrade(rt: &ID2D1RenderTarget, stops: &[(f32, [f32; 3], f32)]) -> Result<ID2D1GradientStopCollection> {
-    let cle: Vec<u32> = stops.iter().flat_map(|&(p, c, a)| [p, c[0], c[1], c[2], a].map(f32::to_bits)).collect();
-    if let Some(d) = DEGRADES.with(|d| d.borrow().get(&cle).cloned()) {
-        return Ok(d);
-    }
     let gs: Vec<D2D1_GRADIENT_STOP> =
         stops.iter().map(|&(p, c, a)| D2D1_GRADIENT_STOP { position: p, color: col(c, a) }).collect();
-    let d = rt.CreateGradientStopCollection(&gs, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
-    DEGRADES.with(|m| m.borrow_mut().insert(cle, d.clone()));
-    Ok(d)
+    rt.CreateGradientStopCollection(&gs, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
 }
 
 unsafe fn radial(
@@ -523,18 +587,6 @@ unsafe fn radial(
     rt.CreateRadialGradientBrush(&props, None, &coll)
 }
 
-unsafe fn linear(
-    rt: &ID2D1RenderTarget,
-    stops: &[(f32, [f32; 3], f32)],
-) -> Result<ID2D1LinearGradientBrush> {
-    let coll = degrade(rt, stops)?;
-    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-        startPoint: Vector2::new(0.0, 0.0),
-        endPoint: Vector2::new(100.0, 0.0),
-    };
-    rt.CreateLinearGradientBrush(&props, None, &coll)
-}
-
 unsafe fn make_soft_heptagon(factory: &ID2D1Factory) -> Result<ID2D1PathGeometry> {
     let geo = factory.CreatePathGeometry()?;
     let sink = geo.Open()?;
@@ -549,6 +601,110 @@ unsafe fn make_soft_heptagon(factory: &ID2D1Factory) -> Result<ID2D1PathGeometry
     sink.EndFigure(D2D1_FIGURE_END_CLOSED);
     sink.Close()?;
     Ok(geo)
+}
+
+fn lentille(c: [f32; 3]) -> Vec<Etape> {
+    vec![(0.0, c, 0.03), (0.74, c, 0.08), (0.92, c, 0.20), (1.0, c, 0.0)]
+}
+
+/// Courbe de niveau `lv` d'un nœud de rayon `base` : rayon moyen, étirement en largeur, épaisseur en pixels.
+fn courbe(base: f32, lv: usize, rs: f32) -> (f32, f32, f32) {
+    let lv = lv as f32;
+    (base * (1.7 + lv * 1.45), 1.16 + 0.06 * (lv * 1.3).sin(), if lv == 0.0 { 1.35 } else { 0.85 } * rs)
+}
+
+/// Les cercles que `render` dessinera, au repos (ni énergie, ni respiration) : mêmes rayons, mêmes épaisseurs.
+/// Un oubli ne se voit pas, le cercle est alors tracé corde à corde, mais il coûte.
+/// D'abord ceux de chaque image, puis les ondes, plus rares.
+fn cercles(app: &Sim, rs: f32) -> [Vec<Cercle>; 2] {
+    let mut v: Vec<Cercle> = Vec::new();
+    let (nodes_st, rn) = (app.cfg.nodes_style(), rs * SIZES[app.cfg.size]);
+    let (mut petit, mut grand) = (f32::MAX, 0f32);
+    for (i, nd) in app.g.nodes.iter().enumerate() {
+        let base = nd.r * rn;
+        (petit, grand) = (petit.min(base), grand.max(base));
+        match nodes_st {
+            0 if nd.hub => v.extend([
+                (base * 2.25, (0.85 * rs).max(0.6), 1.0, &[] as &[f32]),
+                (base * 3.15, (1.15 * rs).max(0.75), 1.0, &TIRETS_ASTRO),
+                (base * 4.05, (0.85 * rs).max(0.6), 1.0, &TIRETS_ASTRO),
+            ]),
+            1 if nd.hub => {
+                let r = base * 2.35 * 1.45;
+                v.push((r * 1.14, (1.1 * rs / r.max(1.0)).max(0.012) * r * 1.14, 0.90 / 1.14, &[]));
+            }
+            3 => {
+                let niveaux = if nd.hub { 5 } else if i % 3 == 0 { 3 } else { 0 };
+                for lv in 0..niveaux {
+                    let (r, large, w) = courbe(base, lv, rs);
+                    v.push((r * large, (w / r.max(1.0)).max(0.008) * r * large, 0.88 / large, if lv % 2 == 1 { &TIRETS_TOPO } else { &[] }));
+                }
+                if nd.hub {
+                    v.push((base * 0.85 * 2.1, (1.1 * rs).max(0.7), 1.0, &[]));
+                }
+            }
+            4 => {
+                let r = base * if nd.hub { 1.55 } else { 1.05 };
+                v.push((r * 1.22, (if nd.hub { 1.6 } else { 1.0 } * rs).max(0.7), 1.0, &[]));
+                if nd.hub {
+                    v.push((r * 2.25, (0.9 * rs / (r * 2.2).max(1.0)).max(0.01) * r * 2.25, 2.15 / 2.25, &TIRETS_ASTRO));
+                }
+            }
+            5 if nd.hub => v.push((base * 2.5 * 1.6, (1.2 * rs).max(0.8), 1.0, &TIRETS_ASTRO)),
+            _ => {}
+        }
+    }
+    if app.cfg.pulses_style() == 3 {
+        v.push((5.2 * rs, (1.1 * rs).max(0.7), 1.0, &[]));
+    }
+    // Les ondes grandissent d'un palier à l'autre : tous ceux qu'elles traversent.
+    let (mut ondes, mut r) = (Vec::new(), petit * 1.5);
+    while r < grand * 6.3 * 1.1 {
+        ondes.push((r, (1.1 * rs).max(0.6), 1.0, &[] as &[f32]));
+        r *= 2f32.powf(0.25);
+    }
+    [v, ondes]
+}
+
+unsafe fn formes(app: &Sim, rt: &ID2D1RenderTarget, rs: f32) -> Result<Formes> {
+    let (nodes_st, pulses_st) = (app.cfg.nodes_style(), app.cfg.pulses_style());
+    let frange = |c: [f32; 3]| vec![(0.0, c, 0.05), (0.84, c, 0.24), (0.96, c, 0.10), (1.0, c, 0.0)];
+    let mut halos: Vec<Vec<Etape>> = BOKEH_LENS.iter().map(|&c| lentille(c)).collect();
+    halos.extend([frange(ROSE_FRINGE), frange(OPAL_FRINGE)]);
+    // Les nœuds d'une même couleur partagent leurs halos.
+    let mut couleurs: Vec<[f32; 3]> = Vec::new();
+    let mut teintes = Vec::with_capacity(app.g.nodes.len());
+    for nd in &app.g.nodes {
+        if let Some(k) = couleurs.iter().position(|&c| c == nd.c) {
+            teintes.push(k);
+            continue;
+        }
+        teintes.push(couleurs.len());
+        couleurs.push(nd.c);
+        let pastel = mix_col(nd.c, IVORY, 0.40);
+        let bio = mix_col(nd.c, BIO_TINT, 0.34);
+        let warm = mix_col(nd.c, CHAMPAGNE, 0.42);
+        let si = |utile: bool, e: Vec<Etape>| if utile { e } else { Vec::new() };
+        halos.extend([
+            vec![(0.0, IVORY, 0.96), (0.18, pastel, 0.72), (0.48, nd.c, 0.24), (1.0, nd.c, 0.0)],
+            si(nodes_st == 1 || pulses_st == 1, vec![(0.0, IVORY, 0.75), (0.30, bio, 0.42), (0.72, bio, 0.26), (0.90, nd.c, 0.12), (1.0, nd.c, 0.0)]),
+            si(nodes_st == 2, vec![(0.0, warm, 0.18), (0.64, warm, 0.26), (0.88, IVORY, 0.62), (0.96, warm, 0.30), (1.0, warm, 0.0)]),
+            si(nodes_st == 0, vec![(0.0, IVORY, 0.85), (0.35, pastel, 0.40), (1.0, pastel, 0.0)]),
+            vec![(0.0, pastel, 0.28), (0.48, nd.c, 0.09), (1.0, nd.c, 0.0)],
+        ]);
+    }
+
+    // Les épaisseurs suivent l'échelle de l'écran ; si elle change ensuite, les images sont mises à l'échelle.
+    let blanc = [1.0, 1.0, 1.0];
+    let barres = [
+        ((1.3 * rs).max(0.8), vec![(0.0, blanc, 1.0), (0.56, blanc, 0.045 / 0.23), (1.0, blanc, 0.018 / 0.23)]),
+        ((1.3 * rs).max(0.8), vec![(0.0, blanc, 1.0), (0.56, blanc, 0.045 / 0.34), (1.0, blanc, 0.018 / 0.34)]),
+        ((2.3 * rs).max(1.1), vec![(0.0, IVORY, 0.0), (0.55, CHAMPAGNE, 0.22), (1.0, IVORY, 0.72)]),
+        ((2.2 * rs).max(1.0), vec![(0.0, GOLD_LEAF, 0.0), (0.55, GOLD_LEAF, 0.48), (1.0, IVORY, 0.85)]),
+    ];
+    let tirets: [(f32, &[f32]); 2] = [((0.95 * rs).max(0.6), &TIRETS_TOPO), ((0.75 * rs).max(0.5), &TIRETS_ASTRO)];
+    let lutins = Lutins::creer(rt, &halos, &barres, &tirets, &cercles(app, rs), nodes_st == 5)?;
+    Ok(Formes { lutins, teintes, cle: cle(app, rs) })
 }
 
 pub unsafe fn create_target(app: &Sim, factory: &ID2D1Factory, hwnd: HWND, scr: &View) -> Result<Target> {
@@ -567,7 +723,6 @@ pub unsafe fn create_target(app: &Sim, factory: &ID2D1Factory, hwnd: HWND, scr: 
     };
     let rt = crate::commun::cible_rendu_avec(factory, &rtp, &hp)?;
     rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    DEGRADES.with(|d| d.borrow_mut().clear());
 
     let (wf, hf) = (scr.w as f32, scr.h as f32);
     let z = Vector2::new(0.0, 0.0);
@@ -606,9 +761,7 @@ pub unsafe fn create_target(app: &Sim, factory: &ID2D1Factory, hwnd: HWND, scr: 
         radial(&rt, z, 100.0, 100.0, &[(0.0, BOKEH_BIO[1], 0.07), (0.72, BOKEH_BIO[1], 0.12), (1.0, BOKEH_BIO[1], 0.0)])?,
         radial(&rt, z, 100.0, 100.0, &[(0.0, BOKEH_BIO[2], 0.07), (0.72, BOKEH_BIO[2], 0.12), (1.0, BOKEH_BIO[2], 0.0)])?,
     ];
-    let make_lens = |c: [f32; 3]| -> Result<ID2D1RadialGradientBrush> {
-        radial(&rt, z, 1.0, 1.0, &[(0.0, c, 0.03), (0.74, c, 0.08), (0.92, c, 0.20), (1.0, c, 0.0)])
-    };
+    let make_lens = |c| radial(&rt, z, 1.0, 1.0, &lentille(c));
     let bokeh_lens = [
         make_lens(BOKEH_LENS[0])?,
         make_lens(BOKEH_LENS[1])?,
@@ -616,108 +769,9 @@ pub unsafe fn create_target(app: &Sim, factory: &ID2D1Factory, hwnd: HWND, scr: 
         make_lens(BOKEH_LENS[3])?,
     ];
 
-    let mut glow_star = Vec::with_capacity(app.g.nodes.len());
-    let mut glow_soma = Vec::with_capacity(app.g.nodes.len());
-    let mut glow_lens = Vec::with_capacity(app.g.nodes.len());
-    let mut spindle = Vec::with_capacity(app.g.nodes.len());
-    let mut halo = Vec::with_capacity(app.g.nodes.len());
-
-    for nd in &app.g.nodes {
-        let pastel = mix_col(nd.c, IVORY, 0.40);
-        let bio = mix_col(nd.c, BIO_TINT, 0.34);
-        let warm = mix_col(nd.c, CHAMPAGNE, 0.42);
-
-        glow_star.push(radial(
-            &rt,
-            z,
-            1.0,
-            1.0,
-            &[(0.0, IVORY, 0.96), (0.18, pastel, 0.72), (0.48, nd.c, 0.24), (1.0, nd.c, 0.0)],
-        )?);
-        glow_soma.push(radial(
-            &rt,
-            z,
-            1.0,
-            1.0,
-            &[(0.0, IVORY, 0.75), (0.30, bio, 0.42), (0.72, bio, 0.26), (0.90, nd.c, 0.12), (1.0, nd.c, 0.0)],
-        )?);
-        glow_lens.push(radial(
-            &rt,
-            z,
-            1.0,
-            1.0,
-            &[(0.0, warm, 0.18), (0.64, warm, 0.26), (0.88, IVORY, 0.62), (0.96, warm, 0.30), (1.0, warm, 0.0)],
-        )?);
-        spindle.push(radial(
-            &rt,
-            z,
-            1.0,
-            1.0,
-            &[(0.0, IVORY, 0.85), (0.35, pastel, 0.40), (1.0, pastel, 0.0)],
-        )?);
-        halo.push(if nd.hub {
-            Some(radial(&rt, z, 100.0, 100.0, &[(0.0, pastel, 0.28), (0.48, nd.c, 0.09), (1.0, nd.c, 0.0)])?)
-        } else {
-            None
-        });
-    }
-
-    let mut edge_astro = Vec::with_capacity(app.g.edges.len());
-    for &(a, b) in &app.g.edges {
-        let ca = mix_col(app.g.nodes[a].c, IVORY, 0.38);
-        let cb = mix_col(app.g.nodes[b].c, IVORY, 0.38);
-        let cm = mix_col(ca, cb, 0.5);
-        let hi = if app.g.nodes[a].hub || app.g.nodes[b].hub { 0.34 } else { 0.23 };
-        edge_astro.push(linear(
-            &rt,
-            &[(0.0, ca, hi), (0.28, ca, 0.045), (0.50, cm, 0.018), (0.72, cb, 0.045), (1.0, cb, hi)],
-        )?);
-    }
-
-    let trail_grad = linear(&rt, &[(0.0, IVORY, 0.0), (0.55, CHAMPAGNE, 0.22), (1.0, IVORY, 0.72)])?;
-    let gold_grad = linear(&rt, &[(0.0, GOLD_LEAF, 0.0), (0.55, GOLD_LEAF, 0.48), (1.0, IVORY, 0.85)])?;
-    let fringe_warm = radial(
-        &rt,
-        z,
-        1.0,
-        1.0,
-        &[(0.0, ROSE_FRINGE, 0.05), (0.84, ROSE_FRINGE, 0.24), (0.96, ROSE_FRINGE, 0.10), (1.0, ROSE_FRINGE, 0.0)],
-    )?;
-    let fringe_cool = radial(
-        &rt,
-        z,
-        1.0,
-        1.0,
-        &[(0.0, OPAL_FRINGE, 0.05), (0.84, OPAL_FRINGE, 0.24), (0.96, OPAL_FRINGE, 0.10), (1.0, OPAL_FRINGE, 0.0)],
-    )?;
-
-    // Les pinceaux gardent leurs dégradés : la table n'a plus à les retenir.
-    DEGRADES.with(|d| d.borrow_mut().clear());
+    let formes = formes(app, &rt, screen_mapping(app, scr, wf, hf).4)?;
 
     let heptagon = make_soft_heptagon(factory)?;
-
-    let dash_props = D2D1_STROKE_STYLE_PROPERTIES {
-        startCap: D2D1_CAP_STYLE_ROUND,
-        endCap: D2D1_CAP_STYLE_ROUND,
-        dashCap: D2D1_CAP_STYLE_ROUND,
-        lineJoin: D2D1_LINE_JOIN_ROUND,
-        miterLimit: 2.0,
-        dashStyle: D2D1_DASH_STYLE_CUSTOM,
-        dashOffset: 0.0,
-    };
-    let astro_dash = factory.CreateStrokeStyle(&dash_props, Some(&[6.5, 4.0, 1.4, 4.0]))?;
-    let topo_dash = factory.CreateStrokeStyle(&dash_props, Some(&[10.0, 5.5]))?;
-
-    let round_props = D2D1_STROKE_STYLE_PROPERTIES {
-        startCap: D2D1_CAP_STYLE_ROUND,
-        endCap: D2D1_CAP_STYLE_ROUND,
-        dashCap: D2D1_CAP_STYLE_ROUND,
-        lineJoin: D2D1_LINE_JOIN_ROUND,
-        miterLimit: 2.0,
-        dashStyle: D2D1_DASH_STYLE_SOLID,
-        dashOffset: 0.0,
-    };
-    let round_stroke = factory.CreateStrokeStyle(&round_props, None)?;
 
     let solid = rt.CreateSolidColorBrush(&col([1.0, 1.0, 1.0], 1.0), None)?;
     let bprops = D2D1_BITMAP_PROPERTIES {
@@ -735,35 +789,60 @@ pub unsafe fn create_target(app: &Sim, factory: &ID2D1Factory, hwnd: HWND, scr: 
         .ok();
 
     let gear = commun::gear(factory, 12)?;
-    let decor = std::cell::OnceCell::new();
-
     Ok(Target {
         gear,
-        decor,
+        decor: Default::default(),
+        fond: Default::default(),
         rt,
         bg,
         vig,
         bokeh_astro,
         bokeh_bio,
         bokeh_lens,
-        glow_star,
-        glow_soma,
-        glow_lens,
-        spindle,
-        halo,
-        edge_astro,
-        trail_grad,
-        gold_grad,
-        fringe_warm,
-        fringe_cool,
+        formes: formes.into(),
         heptagon,
-        astro_dash,
-        topo_dash,
-        round_stroke,
         solid,
         back,
     })
 }
+/// Ce qui ne bouge jamais derrière le reste : dégradé et décor du thème. Refait seulement si le cadre ou le style change.
+/// None sans décor, ou si l'image n'a pas pu être faite : `peindre_fond` dessine alors directement.
+unsafe fn composer_fond(app: &Sim, tg: &Target, cle: CleFond) -> Option<ID2D1Bitmap> {
+    let mut fond = tg.fond.borrow_mut();
+    if let Some((image, _)) = fond.as_ref().filter(|f| f.1 == cle) {
+        return Some(image.clone());
+    }
+    let ancien = fond.as_ref().map(|f| f.0.clone());
+    let mut decor = tg.decor.borrow_mut();
+    if decor.is_none() {
+        // Autre style : l'ancien fond reste le temps de décoder l'image dans un autre fil.
+        if ancien.is_some() && !commun::preparer_decor("cerveau") {
+            return ancien;
+        }
+        *decor = Some(commun::image_theme(&tg.rt, "cerveau"));
+    }
+    let Some(Some(img)) = &*decor else { return ancien };
+    let c = tg.rt.CreateCompatibleRenderTarget(None, None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE).ok()?;
+    c.BeginDraw();
+    peindre_fond(tg, &c, cle, Some(img));
+    c.EndDraw(None, None).ok()?;
+    let image = c.GetBitmap().ok()?;
+    *fond = Some((image.clone(), cle));
+    if !app.cfg.panorama {
+        *decor = None;
+    }
+    Some(image)
+}
+
+unsafe fn peindre_fond(tg: &Target, rt: &ID2D1RenderTarget, ([l, tp, w, h], style): CleFond, decor: Option<&ID2D1Bitmap>) {
+    let s = rt.GetSize();
+    rt.Clear(Some(&col([0.008, 0.014, 0.026], 1.0) as *const D2D1_COLOR_F));
+    rt.FillRectangle(&rect(0.0, 0.0, s.width, s.height), &tg.bg[style]);
+    if let Some(img) = decor {
+        commun::couvrir(rt, img, rect(l, tp, l + w, tp + h), 0.92);
+    }
+}
+
 // ---------------------------------------------------------------- animation
 
 unsafe fn update(app: &mut Sim, t: f32, dt: f32) {
@@ -1009,15 +1088,23 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
     let (sx_sc, sy_sc, ox, oy, rs) = screen_mapping(app, scr, wf, hf);
     let rn = rs * SIZES[app.cfg.size];
     let cur = cursor_on_screen(app, scr);
-    let rnd_st = Some(&tg.round_stroke);
-    let unit_el = el(Vector2::new(0.0, 0.0), 1.0);
+    if tg.formes.borrow().cle != cle(app, rs) {
+        if let Ok(f) = formes(app, rt, rs) {
+            tg.formes.replace(f);
+        }
+    }
+    let formes = tg.formes.borrow();
+    let lu = &formes.lutins;
+    lu.debuter();
+    use Bout::{Colle, Franc, Rond};
+    // Halo d'un nœud, dans sa couleur.
+    let halo = |i: usize, sorte: usize| &lu.halos[HALOS_COMMUNS + formes.teintes[i] * HALOS_PAR_COULEUR + sorte];
+    let cercle = |p: Vector2, ang: f32, r: f32, repos: f32, w: f32, c: D2D1_COLOR_F, motif: &[f32]| lu.anneau(mat_xform(p, ang, r, r), repos, w / r, c, motif);
+    let clair = |a: f32| col([1.0, 1.0, 1.0], a);
 
     let map = |p: Vector2| Vector2::new(p.X * sx_sc + ox, p.Y * sy_sc + oy);
-    let mnode = |idx: usize| node_screen_pos(app, idx, sx_sc, sy_sc, ox, oy, cur, rs);
-
-    rt.BeginDraw();
-    rt.Clear(Some(&col([0.008, 0.014, 0.026], 1.0) as *const D2D1_COLOR_F));
-    rt.FillRectangle(&rect(0.0, 0.0, wf, hf), &tg.bg[style]);
+    let places: Vec<(Vector2, f32)> = (0..app.g.nodes.len()).map(|i| node_screen_pos(app, i, sx_sc, sy_sc, ox, oy, cur, rs)).collect();
+    let mnode = |idx: usize| places[idx];
 
     // 0 bis. Décor en image du thème (couvre l'écran, ou tout le panorama). Avec lui, les fonds dessinés
     // (poussière, bokeh, météores, profondeur) s'effacent et la nébuleuse s'atténue.
@@ -1025,21 +1112,26 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
         Some((dx, dy, dw, dh)) => (dx - scr.rc.left as f32, dy - scr.rc.top as f32, dw, dh),
         None => (0.0, 0.0, wf, hf),
     };
-    let decor = tg.decor.get_or_init(|| commun::image_theme(rt, "cerveau")).as_ref();
-    let image = decor.is_some();
-    match decor {
-        Some(img) => commun::couvrir(rt, img, rect(l, tp, l + w, tp + h), 0.92),
-        // Décor provisoire du steampunk sans son image : deux grands rouages
-        None if style == 5 && commun::theme() == "steampunk" => {
-            for &(cx, cy, r, sp) in &[(0.06f32, 0.88f32, 0.46f32, 0.012f32), (0.96, 0.08, 0.36, -0.017)] {
-                rt.SetTransform(&mat_xform(Vector2::new(l + cx * w, tp + cy * h), t * sp, r * h, r * h));
-                tg.solid.SetColor(&col(BRASS, 0.09));
-                rt.FillGeometry(&tg.gear, &tg.solid, None);
-                rt.SetTransform(&IDENTITY);
-            }
-        }
-        None => {}
+    let cle_fond = ([l, tp, w, h], style);
+    let fond = composer_fond(app, tg, cle_fond);
+    let decor = tg.decor.borrow();
+    let decor = decor.as_ref().and_then(Option::as_ref);
+    let image = fond.is_some() || decor.is_some();
+    rt.BeginDraw();
+    match &fond {
+        Some(f) => rt.DrawBitmap(f, None, 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None),
+        None => peindre_fond(tg, rt, cle_fond, decor),
     }
+    // Décor provisoire du steampunk sans son image : deux grands rouages
+    if !image && style == 5 && commun::theme() == "steampunk" {
+        for &(cx, cy, r, sp) in &[(0.06f32, 0.88f32, 0.46f32, 0.012f32), (0.96, 0.08, 0.36, -0.017)] {
+            rt.SetTransform(&mat_xform(Vector2::new(l + cx * w, tp + cy * h), t * sp, r * h, r * h));
+            tg.solid.SetColor(&col(BRASS, 0.09));
+            rt.FillGeometry(&tg.gear, &tg.solid, None);
+            rt.SetTransform(&IDENTITY);
+        }
+    }
+    crate::effets::fond(rt, &tg.solid, wf, hf, 0.0);
 
     // 1. Nébuleuse issue des notes (alignée sur les nœuds en mode Répliquer ET Panorama)
     if let Some(bmp) = tg.back.as_ref().filter(|_| app.cfg.on(0)) {
@@ -1088,9 +1180,8 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
                 }
             };
             let a = (if style == 4 { 0.09 } else { 0.07 }) + 0.20 * (0.5 + 0.5 * (t * tw_spd + s[2] * 6.28).sin());
-            tg.solid.SetColor(&col(base_c, a));
             let rad = (0.55 + 1.15 * s[3]) * rs.max(0.6);
-            rt.FillEllipse(&el(Vector2::new(sx, sy), rad), &tg.solid);
+            lu.disque(Vector2::new(sx, sy), rad, col(base_c, a));
         }
     }
 
@@ -1105,8 +1196,7 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
         if links_st == 0 {
             for &(a, b) in &app.g.edges {
                 let c = mix_col(app.g.nodes[a].c, app.g.nodes[b].c, 0.5);
-                tg.solid.SetColor(&col(c, 0.04));
-                rt.DrawLine(gp(app.pos[a]), gp(app.pos[b]), &tg.solid, (0.95 * rs).max(0.6), rnd_st);
+                lu.trait_(gp(app.pos[a]), gp(app.pos[b]), (0.95 * rs).max(0.6), col(c, 0.04), [Colle; 2]);
             }
         }
         for (i2, nd) in app.g.nodes.iter().enumerate() {
@@ -1116,26 +1206,23 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
             let p = gp(app.pos[i2]);
             let r = nd.r * rn * gz * if nodes_st == 2 { 4.2 } else { 2.6 };
             if nodes_st == 2 {
+                lu.vider();
                 let br = &tg.bokeh_lens[i2 % 4];
                 rt.SetTransform(&mat_xform(p, t * 0.03 + nd.ph, r, r));
                 br.SetOpacity(0.50);
                 rt.FillGeometry(&tg.heptagon, br, None);
                 rt.SetTransform(&IDENTITY);
             } else if nodes_st == 4 {
-                tg.solid.SetColor(&col(GOLD_LEAF, 0.04));
-                rt.FillEllipse(&el(p, r), &tg.solid);
+                lu.disque(p, r, col(GOLD_LEAF, 0.04));
             } else {
-                let br = &tg.glow_star[i2];
-                rt.SetTransform(&mat_xform(p, 0.0, r, r));
-                br.SetOpacity(0.14);
-                rt.FillEllipse(&unit_el, br);
-                rt.SetTransform(&IDENTITY);
+                lu.poser(halo(i2, ETOILE), mat_xform(p, 0.0, r, r), clair(0.14));
             }
         }
     }
 
     // 4. Brume / bokeh d'arrière-plan (élément 4)
     if app.cfg.on(4) && links_st != 2 && !image {
+        lu.vider();
         match style {
             0 => {
                 for (k, b) in app.bokeh.iter().take(16).enumerate() {
@@ -1181,7 +1268,6 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
             let mid = Vector2::new((pa.X + pb.X) * 0.5, (pa.Y + pb.Y) * 0.5);
             let ctrl = Vector2::new(mid.X + (ctr_g.X - mid.X) * 0.42, mid.Y + (ctr_g.Y - mid.Y) * 0.42);
             let mut prev = pa;
-            tg.solid.SetColor(&col(IVORY, 0.075));
             for s in 1..=12 {
                 let u = s as f32 / 12.0;
                 let v = 1.0 - u;
@@ -1189,7 +1275,7 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
                     v * v * pa.X + 2.0 * v * u * ctrl.X + u * u * pb.X,
                     v * v * pa.Y + 2.0 * v * u * ctrl.Y + u * u * pb.Y,
                 );
-                rt.DrawLine(prev, cur, &tg.solid, (0.75 * rs).max(0.5), Some(&tg.astro_dash));
+                lu.tirets(BANDE_ASTRO, prev, cur, (0.75 * rs).max(0.5), col(IVORY, 0.075));
                 prev = cur;
             }
         }
@@ -1208,18 +1294,17 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
             for lv in 0..levels {
                 let frac = (lv as f32 + 1.0) / levels as f32;
                 let wave = 1.0 + 0.04 * (t * 0.45 - frac * 3.0 + nd.ph).sin();
-                let rad = nd.r * rn * (1.7 + lv as f32 * 1.45) * wave;
+                let (repos, large, w) = courbe(nd.r * rn, lv, rs);
+                let rad = repos * wave;
                 let a = (0.24 - lv as f32 * 0.038).max(0.05) + 0.14 * e * (1.0 - frac);
-                tg.solid.SetColor(&col(lc, a));
                 let rot = nd.ph + 0.06 * (t * 0.12 + nd.ph).sin();
-                rt.SetTransform(&mat_xform(p, rot, rad * (1.16 + 0.06 * (lv as f32 * 1.3).sin()), rad * 0.88));
-                rt.DrawEllipse(
-                    &unit_el,
-                    &tg.solid,
-                    ((if lv == 0 { 1.35 } else { 0.85 }) * rs / rad.max(1.0)).max(0.008),
-                    if lv % 2 == 1 { Some(&tg.topo_dash) } else { None },
+                lu.anneau(
+                    mat_xform(p, rot, rad * large, rad * 0.88),
+                    repos * large,
+                    (w / rad.max(1.0)).max(0.008),
+                    col(lc, a),
+                    if lv % 2 == 1 { &TIRETS_TOPO } else { &[] },
                 );
-                rt.SetTransform(&IDENTITY);
             }
         }
     }
@@ -1229,16 +1314,17 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
         match links_st {
             // Astrolabe : liens fondus au centre + repères d'arpentage
             0 => {
-                let lw = (1.3 * rs).max(0.8);
-                for (ei, &(a, b)) in app.g.edges.iter().enumerate() {
+                for &(a, b) in &app.g.edges {
                     let (pa, ha) = mnode(a);
                     let (pb, hb) = mnode(b);
                     let e = app.energy[a].max(app.energy[b]).max(ha.max(hb) * 0.6).min(1.0);
-                    let br = &tg.edge_astro[ei];
-                    br.SetStartPoint(pa);
-                    br.SetEndPoint(pb);
-                    br.SetOpacity((0.85 + 0.65 * e).min(1.0));
-                    rt.DrawLine(pa, pb, br, lw * (1.0 + 0.35 * e), rnd_st);
+                    let mi = Vector2::new((pa.X + pb.X) * 0.5, (pa.Y + pb.Y) * 0.5);
+                    let (sorte, hi) = if app.g.nodes[a].hub || app.g.nodes[b].hub { (LIEN_HUB, 0.34) } else { (LIEN, 0.23) };
+                    let w = (1.3 * rs).max(0.8) * (1.0 + 0.35 * e);
+                    for (n, p) in [(a, pa), (b, pb)] {
+                        let c = col(mix_col(app.g.nodes[n].c, IVORY, 0.38), hi * (0.85 + 0.65 * e).min(1.0));
+                        lu.barre(sorte, p, mi, w, c);
+                    }
 
                     if app.g.nodes[a].hub || app.g.nodes[b].hub {
                         let (dx, dy) = (pb.X - pa.X, pb.Y - pa.Y);
@@ -1247,13 +1333,12 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
                             let (nx, ny) = (-dy / len * 3.2 * rs, dx / len * 3.2 * rs);
                             let u = if app.g.nodes[a].hub { 0.16 } else { 0.84 };
                             let tp = Vector2::new(pa.X + dx * u, pa.Y + dy * u);
-                            tg.solid.SetColor(&col(IVORY, 0.16 + 0.18 * e));
-                            rt.DrawLine(
+                            lu.trait_(
                                 Vector2::new(tp.X - nx, tp.Y - ny),
                                 Vector2::new(tp.X + nx, tp.Y + ny),
-                                &tg.solid,
                                 (0.8 * rs).max(0.5),
-                                rnd_st,
+                                col(IVORY, 0.16 + 0.18 * e),
+                                [Rond; 2],
                             );
                         }
                     }
@@ -1274,16 +1359,14 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
                     if na.hub || na.r > 12.0 {
                         let p_join = bezier(pa, c1, c2, pb, 0.14);
                         let off = na.r * rn * 0.55;
-                        tg.solid.SetColor(&col(ca, 0.14 + 0.18 * app.energy[a].min(1.0)));
-                        rt.DrawLine(Vector2::new(pa.X + nrm.X * off, pa.Y + nrm.Y * off), p_join, &tg.solid, base_w * 0.85, rnd_st);
-                        rt.DrawLine(Vector2::new(pa.X - nrm.X * off, pa.Y - nrm.Y * off), p_join, &tg.solid, base_w * 0.85, rnd_st);
+                        lu.trait_(Vector2::new(pa.X + nrm.X * off, pa.Y + nrm.Y * off), p_join, base_w * 0.85, col(ca, 0.14 + 0.18 * app.energy[a].min(1.0)), [Colle; 2]);
+                        lu.trait_(Vector2::new(pa.X - nrm.X * off, pa.Y - nrm.Y * off), p_join, base_w * 0.85, col(ca, 0.14 + 0.18 * app.energy[a].min(1.0)), [Colle; 2]);
                     }
                     if nb.hub || nb.r > 12.0 {
                         let p_join = bezier(pa, c1, c2, pb, 0.86);
                         let off = nb.r * rn * 0.55;
-                        tg.solid.SetColor(&col(cb, 0.14 + 0.18 * app.energy[b].min(1.0)));
-                        rt.DrawLine(Vector2::new(pb.X + nrm.X * off, pb.Y + nrm.Y * off), p_join, &tg.solid, base_w * 0.85, rnd_st);
-                        rt.DrawLine(Vector2::new(pb.X - nrm.X * off, pb.Y - nrm.Y * off), p_join, &tg.solid, base_w * 0.85, rnd_st);
+                        lu.trait_(Vector2::new(pb.X + nrm.X * off, pb.Y + nrm.Y * off), p_join, base_w * 0.85, col(cb, 0.14 + 0.18 * app.energy[b].min(1.0)), [Colle; 2]);
+                        lu.trait_(Vector2::new(pb.X - nrm.X * off, pb.Y - nrm.Y * off), p_join, base_w * 0.85, col(cb, 0.14 + 0.18 * app.energy[b].min(1.0)), [Colle; 2]);
                     }
 
                     let myelin = na.hub || nb.hub;
@@ -1296,13 +1379,11 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
                         let c = mix_col(ca, cb, um);
                         let alpha = 0.065 + 0.15 * end_k + 0.14 * e;
                         let w = base_w * (0.85 + 1.35 * end_k);
-                        tg.solid.SetColor(&col(c, alpha));
-                        rt.DrawLine(prev, cur, &tg.solid, w, rnd_st);
+                        lu.trait_(prev, cur, w, col(c, alpha), [Colle; 2]);
 
                         // Gainage de myéline translucide sur les grandes artères neuronales
                         if myelin && (s == 2 || s == 4 || s == 6) {
-                            tg.solid.SetColor(&col(mix_col(c, IVORY, 0.45), 0.10 + 0.18 * e));
-                            rt.DrawLine(prev, cur, &tg.solid, base_w * 3.1, rnd_st);
+                            lu.trait_(prev, cur, base_w * 3.1, col(mix_col(c, IVORY, 0.45), 0.10 + 0.18 * e), [Rond; 2]);
                         }
                         prev = cur;
                     }
@@ -1330,8 +1411,7 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
                         let cur = catenary_pt(pa, pb, sag, sway_x, u);
                         let um = u - 0.5 / 6.0;
                         let end_fade = 0.05 + 0.18 * ((um - 0.5).abs() * 2.0).powi(2) + 0.10 * e;
-                        tg.solid.SetColor(&col(mix_col(ca, cb, um), end_fade));
-                        rt.DrawLine(prev, cur, &tg.solid, fw, rnd_st);
+                        lu.trait_(prev, cur, fw, col(mix_col(ca, cb, um), end_fade), [Colle; 2]);
                         prev = cur;
                     }
 
@@ -1342,10 +1422,8 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
                             let dp = catenary_pt(pa, pb, sag, sway_x, du);
                             let dc = mix_col(ca, cb, du);
                             let dr = (1.6 + if (du - 0.5).abs() < 0.05 { 0.75 } else { 0.0 }) * rs;
-                            tg.solid.SetColor(&col(dc, 0.22 + 0.25 * e));
-                            rt.FillEllipse(&el(dp, dr * 1.8), &tg.solid);
-                            tg.solid.SetColor(&col(IVORY, 0.52 + 0.30 * e));
-                            rt.FillEllipse(&el(Vector2::new(dp.X - dr * 0.25, dp.Y - dr * 0.25), dr * 0.65), &tg.solid);
+                            lu.disque(dp, dr * 1.8, col(dc, 0.22 + 0.25 * e));
+                            lu.disque(Vector2::new(dp.X - dr * 0.25, dp.Y - dr * 0.25), dr * 0.65, col(IVORY, 0.52 + 0.30 * e));
                         }
                     }
                 }
@@ -1358,8 +1436,7 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
                     let (pb, hb) = mnode(b);
                     let e = app.energy[a].max(app.energy[b]).max(ha.max(hb) * 0.6).min(1.0);
                     let c = mix_col(mix_col(app.g.nodes[a].c, app.g.nodes[b].c, 0.5), TOPO_LINE, 0.55);
-                    tg.solid.SetColor(&col(c, 0.14 + 0.24 * e));
-                    rt.DrawLine(pa, pb, &tg.solid, lw, Some(&tg.topo_dash));
+                    lu.tirets(BANDE_TOPO, pa, pb, lw, col(c, 0.14 + 0.24 * e));
                 }
             }
             // Horlogerie : tringles de laiton avec rivets
@@ -1368,12 +1445,9 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
                     let (pa, ha) = mnode(a);
                     let (pb, hb) = mnode(b);
                     let e = app.energy[a].max(app.energy[b]).max(ha.max(hb) * 0.6).min(1.0);
-                    tg.solid.SetColor(&col(BRASS_DARK, 0.30 + 0.20 * e));
-                    rt.DrawLine(pa, pb, &tg.solid, (3.2 * rs).max(1.8), rnd_st);
-                    tg.solid.SetColor(&col(BRASS_LIGHT, 0.26 + 0.34 * e));
-                    rt.DrawLine(pa, pb, &tg.solid, (0.9 * rs).max(0.6), rnd_st);
-                    tg.solid.SetColor(&col(BRASS_LIGHT, 0.45));
-                    rt.FillEllipse(&el(Vector2::new((pa.X + pb.X) * 0.5, (pa.Y + pb.Y) * 0.5), 2.2 * rs), &tg.solid);
+                    lu.trait_(pa, pb, (3.2 * rs).max(1.8), col(BRASS_DARK, 0.30 + 0.20 * e), [Colle; 2]);
+                    lu.trait_(pa, pb, (0.9 * rs).max(0.6), col(BRASS_LIGHT, 0.26 + 0.34 * e), [Colle; 2]);
+                    lu.disque(Vector2::new((pa.X + pb.X) * 0.5, (pa.Y + pb.Y) * 0.5), 2.2 * rs, col(BRASS_LIGHT, 0.45));
                 }
             }
             // Encre & feuille d'or : coups de pinceau courbes effilés
@@ -1392,8 +1466,7 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
                         let um = u - 0.5 / 6.0;
                         let brush_w = (0.65 + 1.55 * (1.0 - (um - 0.5).abs() * 2.0)) * rs;
                         let alpha = (if is_hub { 0.16 } else { 0.085 }) + 0.18 * e;
-                        tg.solid.SetColor(&col(col_stroke, alpha * (0.65 + 0.35 * (um * PI).sin())));
-                        rt.DrawLine(prev, cur, &tg.solid, brush_w.max(0.5), rnd_st);
+                        lu.trait_(prev, cur, brush_w.max(0.5), col(col_stroke, alpha * (0.65 + 0.35 * (um * PI).sin())), [Colle; 2]);
                         prev = cur;
                     }
                 }
@@ -1416,25 +1489,21 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
                 let a1 = a0 + d.curve;
                 let l1 = base_r * d.len * 0.58;
                 let l2 = base_r * d.len * 0.46;
-                let p1 = Vector2::new(p.X + a0.cos() * l1, p.Y + a0.sin() * l1);
-                let p2 = Vector2::new(p1.X + a1.cos() * l2, p1.Y + a1.sin() * l2);
+                let ((s0, c0), (s1, c1)) = (a0.sin_cos(), a1.sin_cos());
+                let p1 = Vector2::new(p.X + c0 * l1, p.Y + s0 * l1);
+                let p2 = Vector2::new(p1.X + c1 * l2, p1.Y + s1 * l2);
 
-                tg.solid.SetColor(&col(bio, base_a));
-                rt.DrawLine(p, p1, &tg.solid, (1.85 * rs).max(0.9), rnd_st);
-                tg.solid.SetColor(&col(bio, base_a * 0.78));
-                rt.DrawLine(p1, p2, &tg.solid, (1.15 * rs).max(0.65), rnd_st);
+                lu.trait_(p, p1, (1.85 * rs).max(0.9), col(bio, base_a), [Colle; 2]);
+                lu.trait_(p1, p2, (1.15 * rs).max(0.65), col(bio, base_a * 0.78), [Colle; 2]);
 
                 let lf = l2 * 0.62;
                 let spine_tw = 0.5 + 0.5 * (t * 3.6 + di as f32 * 2.1 + nd.ph).sin();
-                tg.solid.SetColor(&col(mix_col(bio, IVORY, 0.35 * e), base_a * 0.58));
                 for sgn in [-1.0f32, 1.0] {
-                    let af = a1 + sgn * d.fork;
-                    let pf = Vector2::new(p2.X + af.cos() * lf, p2.Y + af.sin() * lf);
-                    rt.DrawLine(p2, pf, &tg.solid, (0.75 * rs).max(0.5), rnd_st);
+                    let (sf, cf) = (a1 + sgn * d.fork).sin_cos();
+                    let pf = Vector2::new(p2.X + cf * lf, p2.Y + sf * lf);
+                    lu.trait_(p2, pf, (0.75 * rs).max(0.5), col(mix_col(bio, IVORY, 0.35 * e), base_a * 0.58), [Colle, Rond]);
                     if e > 0.25 {
-                        tg.solid.SetColor(&col(IVORY, e * 0.55 * spine_tw));
-                        rt.FillEllipse(&el(pf, (1.2 + 0.7 * spine_tw) * rs), &tg.solid);
-                        tg.solid.SetColor(&col(mix_col(bio, IVORY, 0.35 * e), base_a * 0.58));
+                        lu.disque(pf, (1.2 + 0.7 * spine_tw) * rs, col(IVORY, e * 0.55 * spine_tw));
                     }
                 }
             }
@@ -1447,13 +1516,9 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
         let e = (app.energy[i2] + hov * 0.5).min(1.0);
         let breath = 1.0 + 0.06 * (t * 0.42 + nd.ph).sin();
 
-        if let Some(h) = &tg.halo[i2] {
+        if nd.hub {
             let hr = nd.r * rn * (if nodes_st == 4 { 4.8 } else { 7.0 }) * breath;
-            h.SetCenter(p);
-            h.SetRadiusX(hr);
-            h.SetRadiusY(hr);
-            h.SetOpacity(if nodes_st == 4 { 0.28 } else { 1.0 });
-            rt.FillEllipse(&el(p, hr), h);
+            lu.poser(halo(i2, HALO), mat_xform(p, 0.0, hr, hr), clair(if nodes_st == 4 { 0.28 } else { 1.0 }));
         }
 
         match nodes_st {
@@ -1465,84 +1530,58 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
                     let r_mid = nd.r * rn * 3.15;
                     let r_out = nd.r * rn * 4.05;
 
-                    tg.solid.SetColor(&col(pastel, 0.16 + 0.12 * e));
-                    rt.DrawEllipse(&el(p, r_in), &tg.solid, (0.85 * rs).max(0.6), None);
+                    cercle(p, 0.0, r_in, r_in, (0.85 * rs).max(0.6), col(pastel, 0.16 + 0.12 * e), &[]);
 
-                    rt.SetTransform(&mat_xform(p, t * 0.10 + nd.ph, 1.0, 1.0));
-                    tg.solid.SetColor(&col(pastel, 0.26));
-                    rt.DrawEllipse(&el(Vector2::new(0.0, 0.0), r_mid), &tg.solid, (1.15 * rs).max(0.75), Some(&tg.astro_dash));
+                    cercle(p, t * 0.10 + nd.ph, r_mid, r_mid, (1.15 * rs).max(0.75), col(pastel, 0.26), &TIRETS_ASTRO);
 
-                    rt.SetTransform(&mat_xform(p, -t * 0.065 + nd.ph * 1.7, 1.0, 1.0));
-                    tg.solid.SetColor(&col(IVORY, 0.14));
-                    rt.DrawEllipse(&el(Vector2::new(0.0, 0.0), r_out), &tg.solid, (0.85 * rs).max(0.6), Some(&tg.astro_dash));
-                    rt.SetTransform(&IDENTITY);
+                    cercle(p, -t * 0.065 + nd.ph * 1.7, r_out, r_out, (0.85 * rs).max(0.6), col(IVORY, 0.14), &TIRETS_ASTRO);
 
                     // Lunes orbitales + doux reflet d'éclipse
                     for &(spd, orb, lr) in &[(0.22f32, r_mid, 2.5f32), (-0.14, r_out, 1.8)] {
                         let ang = t * spd + nd.ph * 2.3;
                         let eclipse = 0.72 + 0.28 * ang.sin().abs();
                         let lp = Vector2::new(p.X + ang.cos() * orb, p.Y + ang.sin() * orb);
-                        let g = &tg.glow_star[i2];
-                        rt.SetTransform(&mat_xform(lp, 0.0, lr * 2.4 * rs, lr * 2.4 * rs));
-                        g.SetOpacity(0.88 * eclipse);
-                        rt.FillEllipse(&unit_el, g);
-                        rt.SetTransform(&IDENTITY);
+                        lu.poser(halo(i2, ETOILE), mat_xform(lp, 0.0, lr * 2.4 * rs, lr * 2.4 * rs), clair(0.88 * eclipse));
                     }
                 }
 
                 let gr = nd.r * rn * (2.8 + 0.65 * e) * breath;
-                let g = &tg.glow_star[i2];
-                rt.SetTransform(&mat_xform(p, 0.0, gr, gr));
-                g.SetOpacity(0.95);
-                rt.FillEllipse(&unit_el, g);
+                lu.poser(halo(i2, ETOILE), mat_xform(p, 0.0, gr, gr), clair(0.95));
 
                 if app.cfg.on(6) && (nd.hub || app.g.adj[i2].len() >= 3) {
                     let sl = nd.r * rn * (if nd.hub { 6.8 } else { 3.5 }) * (1.0 + 0.22 * e) * breath;
                     let sw = ((if nd.hub { 1.45 } else { 0.90 }) * rs).max(0.55);
-                    let sp = &tg.spindle[i2];
-                    sp.SetOpacity(if nd.hub { 0.56 } else { 0.36 });
-                    rt.SetTransform(&mat_xform(p, 0.0, sl, sw));
-                    rt.FillEllipse(&unit_el, sp);
-                    rt.SetTransform(&mat_xform(p, 0.0, sw, sl));
-                    rt.FillEllipse(&unit_el, sp);
+                    // Plus fin qu'un pixel, un fuseau tomberait entre deux : élargi, et pâli d'autant.
+                    let fuseau = |ang: f32, l: f32, w: f32, a: f32| {
+                        let large = w.max(1.2);
+                        lu.poser(halo(i2, FUSEAU), mat_xform(p, ang, l, large), clair(a * w / large));
+                    };
+                    let a = if nd.hub { 0.56 } else { 0.36 };
+                    fuseau(0.0, sl, sw, a);
+                    fuseau(PI * 0.5, sl, sw, a);
                     if nd.hub {
-                        sp.SetOpacity(0.28);
-                        rt.SetTransform(&mat_xform(p, PI * 0.25, sl * 0.58, sw * 0.78));
-                        rt.FillEllipse(&unit_el, sp);
-                        rt.SetTransform(&mat_xform(p, PI * 0.25, sw * 0.78, sl * 0.58));
-                        rt.FillEllipse(&unit_el, sp);
+                        fuseau(PI * 0.25, sl * 0.58, sw * 0.78, 0.28);
+                        fuseau(PI * 0.75, sl * 0.58, sw * 0.78, 0.28);
                     }
                 }
-                rt.SetTransform(&IDENTITY);
             }
             // Cortex
             1 => {
                 let mr = nd.r * rn * (if nd.hub { 2.35 } else { 1.85 }) * (1.0 + 0.16 * e);
                 let wob1 = 1.0 + 0.10 * (t * 0.65 + nd.ph).sin();
                 let wob2 = 1.0 + 0.10 * (t * 0.58 + nd.ph * 1.4).cos();
-                let gs = &tg.glow_soma[i2];
-                gs.SetOpacity(0.78 + 0.20 * e);
-                rt.SetTransform(&mat_xform(p, nd.ph + t * 0.12, mr * 1.18 * wob1, mr * 0.86 * wob2));
-                rt.FillEllipse(&unit_el, gs);
-                gs.SetOpacity(0.52 + 0.20 * e);
-                rt.SetTransform(&mat_xform(p, nd.ph + 1.05 - t * 0.09, mr * 1.12 * wob2, mr * 0.84 * wob1));
-                rt.FillEllipse(&unit_el, gs);
+                lu.poser(halo(i2, SOMA), mat_xform(p, nd.ph + t * 0.12, mr * 1.18 * wob1, mr * 0.86 * wob2), clair(0.78 + 0.20 * e));
+                lu.poser(halo(i2, SOMA), mat_xform(p, nd.ph + 1.05 - t * 0.09, mr * 1.12 * wob2, mr * 0.84 * wob1), clair(0.52 + 0.20 * e));
 
                 let nuc_off = Vector2::new(p.X + nd.ph.cos() * mr * 0.12, p.Y + nd.ph.sin() * mr * 0.12);
                 let nr = mr * 0.46;
-                let gn = &tg.glow_star[i2];
-                gn.SetOpacity(0.92);
-                rt.SetTransform(&mat_xform(nuc_off, 0.0, nr, nr));
-                rt.FillEllipse(&unit_el, gn);
-                rt.SetTransform(&IDENTITY);
+                lu.poser(halo(i2, ETOILE), mat_xform(nuc_off, 0.0, nr, nr), clair(0.92));
 
                 if nd.hub && app.cfg.on(8) {
                     let bio = mix_col(nd.c, BIO_TINT, 0.42);
-                    tg.solid.SetColor(&col(bio, 0.20 + 0.18 * e));
                     let env_r = mr * 1.45;
-                    rt.SetTransform(&mat_xform(p, t * 0.14 + nd.ph, env_r * 1.14, env_r * 0.90));
-                    rt.DrawEllipse(&unit_el, &tg.solid, (1.1 * rs / env_r.max(1.0)).max(0.012), None);
-                    rt.SetTransform(&IDENTITY);
+                    let repos = nd.r * rn * 2.35 * 1.45 * 1.14;
+                    lu.anneau(mat_xform(p, t * 0.14 + nd.ph, env_r * 1.14, env_r * 0.90), repos, (1.1 * rs / env_r.max(1.0)).max(0.012), col(bio, 0.20 + 0.18 * e), &[]);
                 }
             }
             // Bokeh f/1.2
@@ -1552,48 +1591,32 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
                     let shift = (3.2 * rs).max(1.5);
                     let ang = t * 0.11 + nd.ph;
                     let (dx, dy) = (ang.cos() * shift, ang.sin() * shift);
-                    tg.fringe_warm.SetOpacity(0.65 + 0.25 * e);
-                    rt.SetTransform(&mat_xform(Vector2::new(p.X + dx, p.Y + dy), 0.0, lr * 1.06, lr * 1.06));
-                    rt.FillEllipse(&unit_el, &tg.fringe_warm);
-                    tg.fringe_cool.SetOpacity(0.65 + 0.25 * e);
-                    rt.SetTransform(&mat_xform(Vector2::new(p.X - dx, p.Y - dy), 0.0, lr * 1.06, lr * 1.06));
-                    rt.FillEllipse(&unit_el, &tg.fringe_cool);
+                    lu.poser(&lu.halos[FRANGE_CHAUDE], mat_xform(Vector2::new(p.X + dx, p.Y + dy), 0.0, lr * 1.06, lr * 1.06), clair(0.65 + 0.25 * e));
+                    lu.poser(&lu.halos[FRANGE_FROIDE], mat_xform(Vector2::new(p.X - dx, p.Y - dy), 0.0, lr * 1.06, lr * 1.06), clair(0.65 + 0.25 * e));
                 }
-                let gl = &tg.glow_lens[i2];
-                gl.SetOpacity(0.84 + 0.16 * e);
-                rt.SetTransform(&mat_xform(p, 0.0, lr, lr));
-                rt.FillEllipse(&unit_el, gl);
+                lu.poser(halo(i2, LENTILLE), mat_xform(p, 0.0, lr, lr), clair(0.84 + 0.16 * e));
 
-                let gs = &tg.glow_star[i2];
                 let cr = lr * 0.48;
-                gs.SetOpacity(0.55 + 0.30 * e);
-                rt.SetTransform(&mat_xform(p, 0.0, cr, cr));
-                rt.FillEllipse(&unit_el, gs);
+                lu.poser(halo(i2, ETOILE), mat_xform(p, 0.0, cr, cr), clair(0.55 + 0.30 * e));
 
                 if app.cfg.on(6) {
                     let hl = Vector2::new(p.X - lr * 0.36, p.Y - lr * 0.36);
                     let hr = (lr * 0.20).max(1.2 * rs);
-                    gs.SetOpacity(0.70);
-                    rt.SetTransform(&mat_xform(hl, -PI * 0.25, hr * 1.35, hr * 0.75));
-                    rt.FillEllipse(&unit_el, gs);
+                    lu.poser(halo(i2, ETOILE), mat_xform(hl, -PI * 0.25, hr * 1.35, hr * 0.75), clair(0.70));
                 }
-                rt.SetTransform(&IDENTITY);
             }
             // Topographique : balise de sommet IGN
             3 => {
                 let r = nd.r * rn * (if nd.hub { 0.85 } else { 0.58 }) * (1.0 + 0.18 * e);
                 let lc = mix_col(nd.c, IVORY, 0.45);
-                tg.solid.SetColor(&col(lc, 0.85 + 0.15 * e));
-                rt.FillEllipse(&el(p, r), &tg.solid);
+                lu.disque(p, r, col(lc, 0.85 + 0.15 * e));
                 if nd.hub {
-                    tg.solid.SetColor(&col(TOPO_LINE, 0.55 + 0.30 * e));
-                    rt.DrawEllipse(&el(p, r * 2.1), &tg.solid, (1.1 * rs).max(0.7), None);
+                    cercle(p, 0.0, r * 2.1, nd.r * rn * 0.85 * 2.1, (1.1 * rs).max(0.7), col(TOPO_LINE, 0.55 + 0.30 * e), &[]);
                 }
                 if app.cfg.on(6) && nd.hub {
                     let sl = r * 3.4;
-                    tg.solid.SetColor(&col(IVORY, 0.35));
-                    rt.DrawLine(Vector2::new(p.X - sl, p.Y), Vector2::new(p.X + sl, p.Y), &tg.solid, (0.75 * rs).max(0.5), None);
-                    rt.DrawLine(Vector2::new(p.X, p.Y - sl), Vector2::new(p.X, p.Y + sl), &tg.solid, (0.75 * rs).max(0.5), None);
+                    lu.trait_(Vector2::new(p.X - sl, p.Y), Vector2::new(p.X + sl, p.Y), (0.75 * rs).max(0.5), col(IVORY, 0.35), [Franc; 2]);
+                    lu.trait_(Vector2::new(p.X, p.Y - sl), Vector2::new(p.X, p.Y + sl), (0.75 * rs).max(0.5), col(IVORY, 0.35), [Franc; 2]);
                 }
             }
             // Horlogerie : rouages engrenés, lampe au centre
@@ -1601,47 +1624,30 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
                 let r = nd.r * rn * (if nd.hub { 2.5 } else { 1.7 }) * (1.0 + 0.10 * e);
                 let sens = if i2 % 2 == 0 { 1.0 } else { -1.0 };
                 let tour = sens * t * (if nd.hub { 0.16 } else { 0.30 }) + nd.ph;
-                rt.SetTransform(&mat_xform(p, tour, r, r));
-                tg.solid.SetColor(&col(mix_col(BRASS, nd.c, 0.16), 0.90));
-                rt.FillGeometry(&tg.gear, &tg.solid, None);
-                rt.SetTransform(&IDENTITY);
-                tg.solid.SetColor(&col(INK_WARM, 0.92));
-                rt.FillEllipse(&el(p, r * 0.46), &tg.solid);
-                let g = &tg.glow_star[i2];
+                lu.rouage(r, mat_xform(p, tour, r, r), col(mix_col(BRASS, nd.c, 0.16), 0.90));
+                lu.disque(p, r * 0.46, col(INK_WARM, 0.92));
                 let lr = r * (0.55 + 0.35 * e);
-                g.SetOpacity(0.70 + 0.30 * e);
-                rt.SetTransform(&mat_xform(p, 0.0, lr, lr));
-                rt.FillEllipse(&unit_el, g);
-                rt.SetTransform(&IDENTITY);
+                lu.poser(halo(i2, ETOILE), mat_xform(p, 0.0, lr, lr), clair(0.70 + 0.30 * e));
                 if nd.hub && app.cfg.on(8) {
-                    tg.solid.SetColor(&col(BRASS_LIGHT, 0.30));
-                    rt.SetTransform(&mat_xform(p, -t * 0.05 + nd.ph, 1.0, 1.0));
-                    rt.DrawEllipse(&el(Vector2::new(0.0, 0.0), r * 1.6), &tg.solid, (1.2 * rs).max(0.8), Some(&tg.astro_dash));
-                    rt.SetTransform(&IDENTITY);
+                    cercle(p, -t * 0.05 + nd.ph, r * 1.6, nd.r * rn * 2.5 * 1.6, (1.2 * rs).max(0.8), col(BRASS_LIGHT, 0.30), &TIRETS_ASTRO);
                 }
             }
             // Encre & feuille d'or (sumi-e)
             4 => {
-                let r = nd.r * rn * (if nd.hub { 1.55 } else { 1.05 }) * (1.0 + 0.12 * e);
+                let repos = nd.r * rn * (if nd.hub { 1.55 } else { 1.05 });
+                let r = repos * (1.0 + 0.12 * e);
                 // Tache d'encre chaude mate
-                tg.solid.SetColor(&col(INK_WARM, 0.88));
-                rt.FillEllipse(&el(p, r * 1.15), &tg.solid);
+                lu.disque(p, r * 1.15, col(INK_WARM, 0.88));
                 // Légère lavis couleur pôle
                 let wash = mix_col(nd.c, GOLD_LEAF, 0.52);
-                tg.solid.SetColor(&col(wash, 0.28 + 0.32 * e));
-                rt.FillEllipse(&el(p, r * 0.85), &tg.solid);
+                lu.disque(p, r * 0.85, col(wash, 0.28 + 0.32 * e));
                 // Cercle d'or brossé
-                tg.solid.SetColor(&col(GOLD_LEAF, 0.58 + 0.32 * e));
-                rt.DrawEllipse(&el(p, r * 1.22), &tg.solid, (if nd.hub { 1.6 } else { 1.0 } * rs).max(0.7), rnd_st);
+                cercle(p, 0.0, r * 1.22, repos * 1.22, (if nd.hub { 1.6 } else { 1.0 } * rs).max(0.7), col(GOLD_LEAF, 0.58 + 0.32 * e), &[]);
                 if nd.hub && app.cfg.on(8) {
-                    rt.SetTransform(&mat_xform(p, t * 0.05 + nd.ph, r * 2.25, r * 2.15));
-                    tg.solid.SetColor(&col(GOLD_LEAF, 0.24));
-                    rt.DrawEllipse(&unit_el, &tg.solid, (0.9 * rs / (r * 2.2).max(1.0)).max(0.01), Some(&tg.astro_dash));
-                    rt.SetTransform(&IDENTITY);
+                    lu.anneau(mat_xform(p, t * 0.05 + nd.ph, r * 2.25, r * 2.15), repos * 2.25, (0.9 * rs / (r * 2.2).max(1.0)).max(0.01), col(GOLD_LEAF, 0.24), &TIRETS_ASTRO);
                 }
                 let core_r = r * 0.28;
-                tg.solid.SetColor(&col(IVORY, 0.72 + 0.25 * e));
-                rt.FillEllipse(&el(p, core_r), &tg.solid);
+                lu.disque(p, core_r, col(IVORY, 0.72 + 0.25 * e));
             }
             _ => {}
         }
@@ -1658,16 +1664,9 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
                     let u_tail = (u - 0.16).max(0.0);
                     let head = Vector2::new(pa.X + (pb.X - pa.X) * u, pa.Y + (pb.Y - pa.Y) * u);
                     let tail = Vector2::new(pa.X + (pb.X - pa.X) * u_tail, pa.Y + (pb.Y - pa.Y) * u_tail);
-                    tg.trail_grad.SetStartPoint(tail);
-                    tg.trail_grad.SetEndPoint(head);
-                    tg.trail_grad.SetOpacity(0.75);
-                    rt.DrawLine(tail, head, &tg.trail_grad, (2.3 * rs).max(1.1), rnd_st);
-                    let g = &tg.glow_star[a];
+                    lu.barre(TRAINEE, tail, head, (2.3 * rs).max(1.1), clair(0.75));
                     let hr = 7.5 * rs;
-                    rt.SetTransform(&mat_xform(head, 0.0, hr, hr));
-                    g.SetOpacity(0.88);
-                    rt.FillEllipse(&unit_el, g);
-                    rt.SetTransform(&IDENTITY);
+                    lu.poser(halo(a, ETOILE), mat_xform(head, 0.0, hr, hr), clair(0.88));
                 }
                 1 => {
                     let (p0, p3, idx_key) = if a < b {
@@ -1687,16 +1686,11 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
                         let q0 = bezier(p0, c1, c2, p3, u0);
                         let q1 = bezier(p0, c1, c2, p3, u1);
                         let c_seg = mix_col(c_base, IVORY, f1 * 0.65);
-                        tg.solid.SetColor(&col(c_seg, 0.16 + 0.52 * f1 * f1));
-                        rt.DrawLine(q0, q1, &tg.solid, (1.2 + 2.4 * f1) * rs, rnd_st);
+                        lu.trait_(q0, q1, (1.2 + 2.4 * f1) * rs, col(c_seg, 0.16 + 0.52 * f1 * f1), [Rond; 2]);
                     }
                     let head = bezier(p0, c1, c2, p3, u_head);
-                    let g = &tg.glow_soma[b];
                     let hr = 7.2 * rs;
-                    rt.SetTransform(&mat_xform(head, 0.0, hr, hr));
-                    g.SetOpacity(0.85);
-                    rt.FillEllipse(&unit_el, g);
-                    rt.SetTransform(&IDENTITY);
+                    lu.poser(halo(b, SOMA), mat_xform(head, 0.0, hr, hr), clair(0.85));
                 }
                 2 => {
                     let dist = ((pb.X - pa.X).powi(2) + (pb.Y - pa.Y).powi(2)).sqrt();
@@ -1707,43 +1701,29 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
                         base_p.X + (t * 2.4 + idx_hint as f32 * 1.9).sin() * 4.5 * rs,
                         base_p.Y + (t * 3.1 + idx_hint as f32 * 2.3).cos() * 3.8 * rs,
                     );
-                    let bl = &tg.bokeh_lens[idx_hint % 4];
                     let br_rad = (14.0 + 4.0 * (t * 4.0 + idx_hint as f32).sin()) * rs;
-                    rt.SetTransform(&mat_xform(fp, 0.0, br_rad, br_rad));
-                    bl.SetOpacity(0.95);
-                    rt.FillEllipse(&unit_el, bl);
-                    let gs = &tg.glow_star[a];
+                    lu.poser(&lu.halos[idx_hint % 4], mat_xform(fp, 0.0, br_rad, br_rad), clair(0.95));
                     let cr = 5.5 * rs;
-                    rt.SetTransform(&mat_xform(fp, 0.0, cr, cr));
-                    gs.SetOpacity(0.92);
-                    rt.FillEllipse(&unit_el, gs);
-                    rt.SetTransform(&IDENTITY);
+                    lu.poser(halo(a, ETOILE), mat_xform(fp, 0.0, cr, cr), clair(0.92));
                 }
                 5 => {
                     for k in (0..4).rev() {
                         let uk = (u - 0.05 * k as f32).max(0.0);
                         let q = Vector2::new(pa.X + (pb.X - pa.X) * uk, pa.Y + (pb.Y - pa.Y) * uk);
-                        tg.solid.SetColor(&col(if k == 0 { IVORY } else { EMBER }, 0.90 - 0.22 * k as f32));
-                        rt.FillEllipse(&el(q, (2.6 + 1.1 * k as f32) * rs * if k == 0 { 1.0 } else { 0.7 }), &tg.solid);
+                        lu.disque(q, (2.6 + 1.1 * k as f32) * rs * if k == 0 { 1.0 } else { 0.7 }, col(if k == 0 { IVORY } else { EMBER }, 0.90 - 0.22 * k as f32));
                     }
                 }
                 3 => {
                     let head = Vector2::new(pa.X + (pb.X - pa.X) * u, pa.Y + (pb.Y - pa.Y) * u);
-                    tg.solid.SetColor(&col(TOPO_LINE, 0.72));
-                    rt.DrawEllipse(&el(head, 5.2 * rs), &tg.solid, (1.1 * rs).max(0.7), None);
-                    tg.solid.SetColor(&col(IVORY, 0.90));
-                    rt.FillEllipse(&el(head, 2.2 * rs), &tg.solid);
+                    cercle(head, 0.0, 5.2 * rs, 5.2 * rs, (1.1 * rs).max(0.7), col(TOPO_LINE, 0.72), &[]);
+                    lu.disque(head, 2.2 * rs, col(IVORY, 0.90));
                 }
                 _ => {
                     let u_tail = (u - 0.22).max(0.0);
                     let head = Vector2::new(pa.X + (pb.X - pa.X) * u, pa.Y + (pb.Y - pa.Y) * u);
                     let tail = Vector2::new(pa.X + (pb.X - pa.X) * u_tail, pa.Y + (pb.Y - pa.Y) * u_tail);
-                    tg.gold_grad.SetStartPoint(tail);
-                    tg.gold_grad.SetEndPoint(head);
-                    tg.gold_grad.SetOpacity(0.88);
-                    rt.DrawLine(tail, head, &tg.gold_grad, (2.2 * rs).max(1.0), rnd_st);
-                    tg.solid.SetColor(&col(IVORY, 0.85));
-                    rt.FillEllipse(&el(head, 2.2 * rs), &tg.solid);
+                    lu.barre(TRAINEE_OR, tail, head, (2.2 * rs).max(1.0), clair(0.88));
+                    lu.disque(head, 2.2 * rs, col(IVORY, 0.85));
                 }
             }
         };
@@ -1767,8 +1747,7 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
                 5 => EMBER,
                 _ => mix_col(nd.c, IVORY, 0.45),
             };
-            tg.solid.SetColor(&col(rc, fade * 0.28));
-            rt.DrawEllipse(&el(p, rad), &tg.solid, (1.1 * rs).max(0.6), None);
+            cercle(p, 0.0, rad, rad, (1.1 * rs).max(0.6), col(rc, fade * 0.28), &[]);
         }
     }
 
@@ -1778,15 +1757,14 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
             let f = (d.age / d.dur).min(1.0);
             let fade = (1.0 - f).max(0.0) * (f * 6.0).min(1.0);
             let dp = map(Vector2::new(d.x, d.y));
-            tg.solid.SetColor(&col(d.c, fade * 0.42));
-            rt.FillEllipse(&D2D1_ELLIPSE { point: dp, radiusX: 1.9 * rs, radiusY: 3.1 * rs }, &tg.solid);
-            tg.solid.SetColor(&col(IVORY, fade * 0.65));
-            rt.FillEllipse(&el(Vector2::new(dp.X, dp.Y + 0.6 * rs), 1.0 * rs), &tg.solid);
+            lu.ellipse(dp, 1.9 * rs, 3.1 * rs, col(d.c, fade * 0.42));
+            lu.disque(Vector2::new(dp.X, dp.Y + 0.6 * rs), 1.0 * rs, col(IVORY, fade * 0.65));
         }
     }
 
     // 12. Grands diaphragmes polygonaux de bokeh d'avant-plan (mode Bokeh)
     if app.cfg.on(4) && links_st == 2 && !image {
+        lu.vider();
         for (k, b) in app.bokeh.iter().enumerate() {
             let x = (b[0] + t * b[3] * 0.0035).rem_euclid(1.0);
             let y = (b[1] + 0.022 * (t * 0.07 + b[4] * 6.28).sin()).rem_euclid(1.0);
@@ -1809,14 +1787,11 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
             let len = (mt.vx * mt.vx + mt.vy * mt.vy).sqrt().max(1.0);
             let tail_g = Vector2::new(head_g.X - mt.vx / len * 290.0, head_g.Y - mt.vy / len * 290.0);
             let (head, tail) = (map(head_g), map(tail_g));
-            tg.trail_grad.SetStartPoint(tail);
-            tg.trail_grad.SetEndPoint(head);
-            tg.trail_grad.SetOpacity(fade * 0.85);
-            rt.DrawLine(tail, head, &tg.trail_grad, (2.4 * rs).max(1.0), rnd_st);
-            tg.solid.SetColor(&col(IVORY, fade * 0.90));
-            rt.FillEllipse(&el(head, 2.8 * rs), &tg.solid);
+            lu.barre(TRAINEE, tail, head, (2.4 * rs).max(1.0), clair(fade * 0.85));
+            lu.disque(head, 2.8 * rs, col(IVORY, fade * 0.90));
         }
     }
+    lu.vider();
 
     // 14. Cycle jour / nuit automatique (si activé)
     if app.cfg.auto_daynight {
@@ -1868,5 +1843,118 @@ pub unsafe fn render(app: &Sim, tg: &Target, scr: &View) -> bool {
     match rt.EndDraw(None, None) {
         Err(e) => e.code() == HRESULT(0x8899000Cu32 as i32),
         Ok(()) => false,
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// Temps processeur consommé par le fil appelant (noyau + programme), en millisecondes.
+    pub unsafe fn temps_du_fil() -> f64 {
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let mut t = [FILETIME::default(); 4];
+        let [a, b, noyau, programme] = &mut t;
+        GetThreadTimes(GetCurrentThread(), a, b, noyau, programme).unwrap();
+        let ms = |f: &FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 10_000.0;
+        ms(&t[2]) + ms(&t[3])
+    }
+
+    /// 80 nœuds (8 pôles, une couleur chacun) et 200 liens, dans le format de graphe.txt.
+    fn graphe_fictif() -> Graph {
+        let couleurs = ["224 82 82", "224 177 82", "177 224 82", "82 224 82", "224 82 177", "166 138 232", "82 224 177", "82 177 224"];
+        let mut s = String::from("3840 2160 80 200\n");
+        for i in 0..80 {
+            let (x, y) = (220 + (i * 7 % 80) * 43, 160 + (i * 37 % 80) * 23);
+            let (r, hub) = if i < 8 { (20.0, 1) } else { (7.3 + (i % 5) as f32 * 0.8, 0) };
+            s += &format!("{x} {y} {r} {} {hub}\n", couleurs[i % 8]);
+        }
+        for k in 0..200 {
+            let a = k % 80;
+            s += &format!("{a} {}\n", (a + [8, 13, 29][k / 80]) % 80);
+        }
+        parse(&s)
+    }
+
+    #[test]
+    fn graphe_aux_couleurs_du_theme_puis_aux_siennes() {
+        let mut g = graphe_fictif();
+        let origine: Vec<[f32; 3]> = g.nodes.iter().map(|n| n.c).collect();
+        g.accorder(Some([0xff0000, 0x00ff00, 0x0000ff, 0xffffff, 0x000000]));
+        // Titre, bordure, texte doux, texte, puis de nouveau titre ; un même groupe garde une même couleur.
+        assert_eq!([0, 1, 2, 3, 4, 8].map(|i| g.nodes[i].c), [[1.0, 0.0, 0.0], [1.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]);
+        g.accorder(None);
+        assert!(g.nodes.iter().map(|n| n.c).eq(origine));
+    }
+
+    #[test]
+    fn style_neutre_sauf_s_il_est_ecrit() {
+        let theme = |t: &str, base| crate::themes::lire(&format!("format=1\nid=\"moi.a\"\nnom=\"a\"\n{t}"), "a", std::path::Path::new("absent"), base).unwrap();
+        let suivre = |t: &str, base| {
+            let mut c = Cfg::DEFAULT;
+            suivre_theme(&mut c, &theme(t, base));
+            c
+        };
+        let neutre = suivre("", None);
+        assert!(neutre.style == 0 && !neutre.on(0) && !neutre.on(6) && !neutre.on(8) && neutre.on(1));
+        for (t, base, style) in [("style=5", None, 5), ("style=0", None, 0), ("", Some(3), 3)] {
+            let mut attendu = Cfg::DEFAULT;
+            apply_style_preset(&mut attendu, style);
+            assert!(suivre(t, base) == attendu, "{t} {base:?}");
+        }
+    }
+
+    /// Repère relatif, pour comparer deux versions du rendu sur la même machine : ce n'est pas la consommation
+    /// réelle. L'image est calculée sans carte graphique, et les fils de calcul de WARP ne sont pas comptés.
+    /// `cargo test --release cout_du_rendu -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn cout_du_rendu() {
+        use windows::Win32::Graphics::Imaging::{GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnDemand};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        const IMAGES: u32 = 200;
+        unsafe {
+            crate::config::sans_dossier();
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap();
+            let rtp = D2D1_RENDER_TARGET_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let g = Rc::new(graphe_fictif());
+            let neb = Rc::new(vec![0u8; creation::NW * creation::NH * 4]);
+            // La 4K en taille grande : la planche la plus chargée.
+            for (w, h, taille) in [(2560u32, 1440u32, None), (3840, 2160, Some(2))] {
+                println!("{w} × {h}");
+                let image = commun::wic().unwrap().CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnDemand).unwrap();
+                commun::hors_ecran(factory.CreateWicBitmapRenderTarget(&image, &rtp).unwrap());
+                let vue = View { rc: RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }, w, h, pano: None };
+                for style in 0..STYLES.len() {
+                    commun::choisir_theme(style);
+                    let mut c = Cfg::DEFAULT;
+                    apply_style_preset(&mut c, style);
+                    c.size = taille.unwrap_or(c.size);
+                    let mut sim = Sim::new(c, g.clone(), neb.clone());
+                    let cible = create_target(&sim, &factory, HWND::default(), &vue).unwrap();
+                    // Hors mesure : le décor se charge à la première image.
+                    for _ in 0..5 {
+                        sim.step(1.0 / 16.0);
+                        assert!(!render(&sim, &cible, &vue));
+                    }
+                    crate::lutins::COMPTE.set((0, 0));
+                    let debut = temps_du_fil();
+                    for _ in 0..IMAGES {
+                        sim.step(1.0 / 16.0);
+                        assert!(!render(&sim, &cible, &vue));
+                    }
+                    let duree = (temps_du_fil() - debut) / IMAGES as f64;
+                    let (lutins, traces) = crate::lutins::COMPTE.get();
+                    let n = IMAGES as usize;
+                    println!("style {style} : {duree:.2} ms, {} lutins et {} anneaux sans image par image ({})", lutins / n, traces / n, STYLES[style]);
+                }
+            }
+        }
     }
 }

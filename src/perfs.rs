@@ -3,7 +3,7 @@
 // tant que la page est visible.
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,8 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
-use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfEntry2, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2};
+use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Performance::{
@@ -21,17 +22,18 @@ use windows::Win32::System::Performance::{
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
 use windows::Win32::System::SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows_numerics::Matrix3x2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::commun::{self, col, ellipse, pt, rect, texte, Aligne, SANS, SERIF};
+use crate::creer_theme::{contraste, lisibles};
 use crate::langue::{anglais, tr};
 
 // ---------------------------------------------------------------- mesures
 
 #[derive(Default, Clone)]
-struct Disque {
-    lettre: String,
-    nom: String,
+pub struct Disque {
+    pub lettre: String,
+    pub nom: String,
     activite: f32,
     libre: u64,
     total: u64,
@@ -69,7 +71,7 @@ struct Gpu {
 
 /// Ce qu'un cadran peut montrer.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Jauge {
+pub enum Jauge {
     Processeur,
     Carte,
     Memoire,
@@ -91,6 +93,155 @@ fn choisir(m: &Mesure) -> [Jauge; 3] {
         Jauge::Reseau
     };
     [Jauge::Processeur, deux, trois]
+}
+
+impl Jauge {
+    /// Dans l'ordre du fichier de réglages (1 à 6 ; 0 : automatique) et de la liste des réglages.
+    pub const TOUTES: [Jauge; 6] = [Jauge::Processeur, Jauge::Carte, Jauge::Memoire, Jauge::TempCarte, Jauge::Disque, Jauge::Reseau];
+
+    fn presente(self, m: &Mesure) -> bool {
+        match self {
+            Jauge::Processeur => true,
+            Jauge::Carte => m.gpu.is_some(),
+            Jauge::Memoire => m.ram.1 > 0,
+            Jauge::TempCarte => m.gpu.is_some_and(|g| g.temp.is_some()),
+            Jauge::Disque => !m.disques.is_empty(),
+            Jauge::Reseau => m.reseau.is_some(),
+        }
+    }
+}
+
+/// Longueur d'un nom court de disque.
+pub const NOM_MAX: usize = 12;
+
+/// Ce que l'utilisateur a choisi de voir, le même sur tous les écrans. Par défaut, tout est automatique.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Choix {
+    /// Disques décochés, un bit par lettre : un disque neuf est montré.
+    pub masques: u32,
+    /// Noms courts, par lettre, complétés par des zéros.
+    noms: [[char; NOM_MAX]; 26],
+    pub cadrans: [Option<Jauge>; 3],
+    pub reseau: bool,
+    pub memoires: bool,
+}
+
+fn rang(lettre: &str) -> Option<usize> {
+    lettre.bytes().next().filter(u8::is_ascii_uppercase).map(|c| usize::from(c - b'A'))
+}
+
+fn bit(lettre: &str) -> u32 {
+    rang(lettre).map_or(0, |i| 1 << i)
+}
+
+impl Choix {
+    pub const DEFAUT: Choix = Choix { masques: 0, noms: [['\0'; NOM_MAX]; 26], cadrans: [None; 3], reseau: true, memoires: true };
+
+    pub fn nom(&self, lettre: &str) -> String {
+        rang(lettre).map_or_else(String::new, |i| self.noms[i].iter().take_while(|&&c| c != '\0').collect())
+    }
+
+    /// Un nom saisi ou relu : sans retour à la ligne ni caractère de commande, et borné.
+    pub fn nommer(&mut self, lettre: &str, nom: &str) {
+        let Some(i) = rang(lettre) else { return };
+        let propre: String = nom.chars().filter(|&c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')).collect();
+        let court: String = propre.trim().chars().take(NOM_MAX).collect();
+        self.noms[i] = ['\0'; NOM_MAX];
+        for (d, c) in self.noms[i].iter_mut().zip(court.trim_end().chars()) {
+            *d = c;
+        }
+    }
+
+    /// Les disques à montrer parmi les présents. Tous ceux qui restent sont décochés : tous, plutôt qu'un cadre vide.
+    pub fn retenus(&self, presents: &[Disque]) -> Vec<Disque> {
+        let v: Vec<Disque> = presents.iter().filter(|d| self.masques & bit(&d.lettre) == 0).cloned().collect();
+        if v.is_empty() { presents.to_vec() } else { v }
+    }
+
+    /// Coche ou décoche un disque présent ; le dernier montré reste coché. Les absents gardent leur choix.
+    pub fn cocher(&mut self, presents: &[Disque], lettre: &str, oui: bool) {
+        let bits = |v: &[Disque]| v.iter().fold(0, |m, d| m | bit(&d.lettre));
+        let vus = bits(&self.retenus(presents));
+        let vus = if oui { vus | bit(lettre) } else { vus & !bit(lettre) };
+        if vus != 0 {
+            let tous = bits(presents);
+            self.masques = self.masques & !tous | tous & !vus;
+        }
+    }
+
+    /// Une jauge donnée à un cadran quitte celui qui l'avait.
+    pub fn regler_cadran(&mut self, i: usize, j: Option<Jauge>) {
+        for c in self.cadrans.iter_mut().filter(|c| **c == j) {
+            *c = None;
+        }
+        self.cadrans[i] = j;
+    }
+
+    /// Les trois cadrans : les jauges demandées et présentes d'abord, le reste comme en automatique.
+    fn jauges(&self, m: &Mesure) -> [Jauge; 3] {
+        let auto = choisir(m);
+        let mut v: [Option<Jauge>; 3] = [None; 3];
+        for i in 0..3 {
+            v[i] = self.cadrans[i].filter(|&j| j.presente(m) && !v.contains(&Some(j)));
+        }
+        for i in 0..3 {
+            if v[i].is_none() && !v.contains(&Some(auto[i])) {
+                v[i] = Some(auto[i]);
+            }
+        }
+        for i in 0..3 {
+            if v[i].is_none() {
+                v[i] = auto.into_iter().chain(Jauge::TOUTES).find(|&j| !v.contains(&Some(j)));
+            }
+        }
+        std::array::from_fn(|i| v[i].unwrap_or(auto[i]))
+    }
+
+    /// Ce que montre la partie droite de la vitre : réseau, mémoires. Rien de coché : les deux.
+    pub fn droite(&self, reseau: bool, programmes: bool) -> (bool, bool) {
+        let rien = !self.reseau && !self.memoires && !programmes;
+        let r = reseau && (self.reseau || rien);
+        (r, self.memoires || rien || (!r && !programmes))
+    }
+
+    /// Une ligne du fichier de réglages ; une valeur abîmée laisse l'automatique.
+    pub fn lire(&mut self, cle: &str, v: &str) {
+        match cle {
+            "perf_disques_masques" => {
+                let lettres = v.bytes().all(|c| c.is_ascii_uppercase());
+                self.masques = if lettres { v.bytes().fold(0, |m, c| m | 1 << (c - b'A')) } else { 0 };
+            }
+            "perf_cadrans" => {
+                for (c, x) in self.cadrans.iter_mut().zip(v.split(',')) {
+                    *c = x.trim().parse::<usize>().ok().and_then(|n| Jauge::TOUTES.get(n.checked_sub(1)?).copied());
+                }
+            }
+            "perf_reseau" => self.reseau = v != "0",
+            "perf_memoires" => self.memoires = v != "0",
+            _ => {
+                if let Some(lettre) = cle.strip_prefix("perf_nom_").filter(|l| l.len() == 1) {
+                    self.nommer(lettre, v);
+                }
+            }
+        }
+    }
+
+    pub fn ecrire(&self) -> String {
+        let lettres = || (b'A'..=b'Z').map(|c| char::from(c).to_string());
+        let masques: String = lettres().filter(|l| self.masques & bit(l) != 0).collect();
+        let c = self.cadrans.map(|c| c.and_then(|j| Jauge::TOUTES.iter().position(|&t| t == j)).map_or(0, |i| i + 1));
+        let mut s = format!(
+            "perf_disques_masques={masques}\nperf_cadrans={},{},{}\nperf_reseau={}\nperf_memoires={}\n",
+            c[0], c[1], c[2], u8::from(self.reseau), u8::from(self.memoires)
+        );
+        for l in lettres() {
+            let n = self.nom(&l);
+            if !n.is_empty() {
+                s.push_str(&format!("perf_nom_{l}={n}\n"));
+            }
+        }
+        s
+    }
 }
 
 /// Les courbes de l'enregistreur : les trois cadrans et la mémoire.
@@ -235,11 +386,59 @@ struct TempsProc {
     nombre: u32,
 }
 
+/// Ce qui change rarement (place et nom des disques, liste des cartes réseau, programmes non affichés) n'est relu
+/// que toutes les dix secondes ; un peu moins, pour tomber sur le relevé de la dixième seconde.
+const RARE: Duration = Duration::from_millis(9500);
+
+fn recent(lu: Option<Instant>) -> bool {
+    lu.is_some_and(|q| q.elapsed() < RARE)
+}
+
+/// Une carte réseau physique : numéro, branchée, octets reçus et envoyés depuis le démarrage.
+type Carte = (u64, bool, u64, u64);
+
+unsafe fn carte(l: &MIB_IF_ROW2) -> Carte {
+    (l.InterfaceLuid.Value, l.OperStatus.0 == 1, l.InOctets, l.OutOctets)
+}
+
+unsafe fn relire_carte(luid: u64) -> Option<Carte> {
+    let mut l = MIB_IF_ROW2 { InterfaceLuid: NET_LUID_LH { Value: luid }, ..Default::default() };
+    (GetIfEntry2(&mut l).0 == 0).then(|| carte(&l))
+}
+
+/// Toutes les cartes physiques, choisies parmi des dizaines de filtres et de tunnels : l'appel le plus long.
+unsafe fn cartes() -> Option<Vec<Carte>> {
+    let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    if GetIfTable2(&mut table).0 != 0 || table.is_null() {
+        return None;
+    }
+    let lignes = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+    // Cartes physiques seulement, pour ne pas compter deux fois le trafic des tunnels et filtres.
+    let v = lignes.iter().filter(|l| l.InterfaceAndOperStatusFlags._bitfield & 1 != 0).map(|l| carte(l)).collect();
+    FreeMibTable(table.cast());
+    Some(v)
+}
+
+/// Octets reçus et envoyés entre deux relevés ; une carte qui vient d'arriver ne compte qu'au suivant.
+fn trafic(avant: &[Carte], apres: &[Carte]) -> (u64, u64) {
+    apres.iter().filter_map(|b| avant.iter().find(|a| a.0 == b.0).map(|a| (a, b))).fold((0, 0), |s, (a, b)| {
+        (s.0 + b.2.saturating_sub(a.2), s.1 + b.3.saturating_sub(a.3))
+    })
+}
+
 struct Releveur {
     avant: Option<Instant>,
     coeurs: Vec<TempsProc>,
     procs: HashMap<usize, i64>,
-    reseau: (u64, u64),
+    /// Dernière lecture des programmes : quand, les plus gourmands (vide : pas encore d'activité), HWiNFO présent.
+    procs_lus: Option<Instant>,
+    gourmands: Vec<(String, f32, u64)>,
+    hwinfo: bool,
+    presents: Vec<Disque>,
+    disques_lus: Option<Instant>,
+    lettres: u32,
+    cartes: Vec<Carte>,
+    cartes_lues: Option<Instant>,
     pdh: Option<(PDH_HQUERY, PDH_HCOUNTER)>,
     nvml: Option<Nvml>,
     /// Compteurs « GPU Engine » de Windows, pour les cartes sans NVML (AMD, Intel).
@@ -266,7 +465,14 @@ impl Releveur {
             avant: None,
             coeurs: Vec::new(),
             procs: HashMap::new(),
-            reseau: (0, 0),
+            procs_lus: None,
+            gourmands: Vec::new(),
+            hwinfo: false,
+            presents: Vec::new(),
+            disques_lus: None,
+            lettres: 0,
+            cartes: Vec::new(),
+            cartes_lues: None,
             pdh,
             nvml,
             moteurs,
@@ -299,7 +505,15 @@ impl Releveur {
     }
 
     /// Les programmes les plus gourmands (instances de même nom additionnées).
-    unsafe fn programmes(&mut self, m: &mut Mesure, dt: f64) -> bool {
+    unsafe fn programmes(&mut self, m: &mut Mesure) -> bool {
+        // Pas affichés : la dernière liste suffit, elle est prête si on les coche.
+        if !(PROGRAMMES.load(Ordering::Relaxed) && !masque()) && recent(self.procs_lus) && !self.gourmands.is_empty() {
+            m.programmes = self.gourmands.clone();
+            return self.hwinfo;
+        }
+        let dt = self.procs_lus.map_or(1.0, |q| q.elapsed().as_secs_f64()).max(0.05);
+        self.procs_lus = Some(Instant::now());
+        self.hwinfo = false;
         let mut rendu = 0u32;
         for _ in 0..3 {
             let taille = (self.tampon.len() * 8) as u32;
@@ -329,7 +543,7 @@ impl Releveur {
             if pid != 0 && !nom_ptr.is_null() {
                 let nom = String::from_utf16_lossy(std::slice::from_raw_parts(nom_ptr, long));
                 let nom = nom.strip_suffix(".exe").unwrap_or(&nom).to_string();
-                hwinfo |= nom.to_ascii_lowercase().starts_with("hwinfo");
+                hwinfo |= nom.get(..6).is_some_and(|n| n.eq_ignore_ascii_case("hwinfo"));
                 temps.insert(pid, cpu);
                 let e = par_nom.entry(nom).or_default();
                 if let Some(a) = self.procs.get(&pid) {
@@ -342,11 +556,13 @@ impl Releveur {
             }
             o += suivant;
         }
-        self.procs = temps;
+        let premiere = std::mem::replace(&mut self.procs, temps).is_empty();
         let mut v: Vec<(String, f32, u64)> = par_nom.into_iter().map(|(n, (c, r))| (n, c as f32, r)).collect();
         v.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.2.cmp(&a.2)));
         v.truncate(5);
+        self.gourmands = if premiere { Vec::new() } else { v.clone() };
         m.programmes = v;
+        self.hwinfo = hwinfo;
         hwinfo
     }
 
@@ -357,48 +573,33 @@ impl Releveur {
                 actif.insert(nom, (100.0 - v).clamp(0.0, 100.0));
             }
         }
-        let masque = GetLogicalDrives();
-        for i in 0..26u8 {
-            if masque & (1 << i) == 0 {
-                continue;
-            }
-            let lettre = format!("{}:", (b'A' + i) as char);
-            let racine = HSTRING::from(format!("{lettre}\\"));
-            if GetDriveTypeW(&racine) != 3 {
-                continue; // disques fixes seulement : un lecteur réseau injoignable ne doit rien bloquer
-            }
-            let (mut libre, mut total) = (0u64, 0u64);
-            if GetDiskFreeSpaceExW(&racine, None, Some(&mut total), Some(&mut libre)).is_err() || total < 4 << 30 {
-                continue;
-            }
-            let activite = actif.get(&lettre).copied().unwrap_or(0.0);
-            let mut nom = [0u16; 64];
-            let _ = GetVolumeInformationW(&racine, Some(&mut nom), None, None, None, None);
-            let nom = String::from_utf16_lossy(&nom[..nom.iter().position(|&c| c == 0).unwrap_or(0)]);
-            m.disques.push(Disque { lettre, nom, activite, libre, total });
+        // Une lettre de plus ou de moins se voit tout de suite.
+        let lettres = GetLogicalDrives();
+        if lettres != self.lettres || !recent(self.disques_lus) {
+            (self.presents, self.lettres, self.disques_lus) = (presents(), lettres, Some(Instant::now()));
+        }
+        for d in &self.presents {
+            let activite = actif.get(&d.lettre).copied().unwrap_or(0.0);
+            m.disques.push(Disque { activite, ..d.clone() });
         }
     }
 
     unsafe fn reseau(&mut self, m: &mut Mesure, dt: f64) {
-        let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
-        if GetIfTable2(&mut table).0 != 0 || table.is_null() {
-            return;
-        }
-        let lignes = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
-        let (mut recu, mut envoye, mut branche) = (0u64, 0u64, false);
-        for l in lignes {
-            // Cartes physiques seulement, pour ne pas compter deux fois le trafic des tunnels et filtres.
-            if l.InterfaceAndOperStatusFlags._bitfield & 1 != 0 {
-                branche |= l.OperStatus.0 == 1;
-                recu += l.InOctets;
-                envoye += l.OutOctets;
+        // Les cartes connues une à une ; une carte partie fait relire toute la liste.
+        let connues = if recent(self.cartes_lues) { self.cartes.iter().map(|c| relire_carte(c.0)).collect() } else { None };
+        let cartes: Vec<Carte> = match connues {
+            Some(v) => v,
+            None => {
+                let Some(v) = cartes() else { return };
+                self.cartes_lues = Some(Instant::now());
+                v
             }
+        };
+        if self.avant.is_some() && cartes.iter().any(|c| c.1) {
+            let (recu, envoye) = trafic(&self.cartes, &cartes);
+            m.reseau = Some((recu as f64 / dt, envoye as f64 / dt));
         }
-        FreeMibTable(table.cast());
-        if self.avant.is_some() && branche {
-            m.reseau = Some((recu.saturating_sub(self.reseau.0) as f64 / dt, envoye.saturating_sub(self.reseau.1) as f64 / dt));
-        }
-        self.reseau = (recu, envoye);
+        self.cartes = cartes;
     }
 
     unsafe fn relever(&mut self) -> Mesure {
@@ -409,7 +610,7 @@ impl Releveur {
             let _ = PdhCollectQueryData(q);
         }
         self.processeur(&mut m);
-        let hwinfo = self.programmes(&mut m, dt);
+        let hwinfo = self.programmes(&mut m);
         self.disques(&mut m);
         self.reseau(&mut m, dt);
         let mut mem = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
@@ -434,6 +635,45 @@ impl Releveur {
         self.avant = Some(Instant::now());
         m
     }
+}
+
+/// Les disques fixes du PC, sans leur activité.
+unsafe fn presents() -> Vec<Disque> {
+    let mut v = Vec::new();
+    let masque = GetLogicalDrives();
+    for i in 0..26u8 {
+        if masque & (1 << i) == 0 {
+            continue;
+        }
+        let lettre = format!("{}:", (b'A' + i) as char);
+        let racine = HSTRING::from(format!("{lettre}\\"));
+        if GetDriveTypeW(&racine) != 3 {
+            continue; // disques fixes seulement : un lecteur réseau injoignable ne doit rien bloquer
+        }
+        let (mut libre, mut total) = (0u64, 0u64);
+        if GetDiskFreeSpaceExW(&racine, None, Some(&mut total), Some(&mut libre)).is_err() || total < 4 << 30 {
+            continue;
+        }
+        let mut nom = [0u16; 64];
+        let _ = GetVolumeInformationW(&racine, Some(&mut nom), None, None, None, None);
+        let nom = String::from_utf16_lossy(&nom[..nom.iter().position(|&c| c == 0).unwrap_or(0)]);
+        v.push(Disque { lettre, nom, activite: 0.0, libre, total });
+    }
+    v
+}
+
+/// Les disques du dernier relevé, pour les réglages : ceux-ci n'interrogent aucun disque, un disque endormi
+/// figerait les fonds. Vide tant que la page n'a pas été montrée ; des disques d'exemple pour `--apercu`.
+pub fn disques_presents() -> Vec<Disque> {
+    if crate::ecrans().is_empty() {
+        return cas("complet").disques;
+    }
+    MESURE.lock().ok().and_then(|m| m.as_ref().map(|m| m.disques.clone())).unwrap_or_default()
+}
+
+/// Faux seulement quand le dernier relevé n'a trouvé aucune carte réseau branchée.
+pub fn reseau_present() -> bool {
+    MESURE.lock().ok().and_then(|m| m.as_ref().map(|m| m.reseau.is_some())).unwrap_or(true)
 }
 
 /// Les valeurs d'un compteur PDH à instances multiples, après `PdhCollectQueryData`.
@@ -484,6 +724,8 @@ unsafe fn temperature_hwinfo() -> Option<String> {
     None
 }
 
+/// Un écran montre les programmes.
+static PROGRAMMES: AtomicBool = AtomicBool::new(false);
 static PERIODE: AtomicU64 = AtomicU64::new(0);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static MESURE: Mutex<Option<Arc<Mesure>>> = Mutex::new(None);
@@ -542,15 +784,16 @@ fn retenir(m: &Mesure) {
 }
 static FIL: OnceLock<std::thread::Thread> = OnceLock::new();
 
-/// Période de mesure en millisecondes ; 0 = aucune mesure.
-pub fn regler(ms: u64) {
+/// Période de mesure en millisecondes ; 0 = aucune mesure. `programmes` : un écran les montre.
+pub fn regler(ms: u64, programmes: bool) {
+    PROGRAMMES.store(programmes, Ordering::Relaxed);
     if PERIODE.swap(ms, Ordering::SeqCst) == ms {
         return;
     }
     if let Some(f) = FIL.get() {
         f.unpark();
     } else if ms > 0 {
-        let h = std::thread::spawn(|| unsafe {
+        let h = crate::commun::fil("mesures", || unsafe {
             let mut r = Releveur::new();
             loop {
                 let ms = PERIODE.load(Ordering::SeqCst);
@@ -558,6 +801,8 @@ pub fn regler(ms: u64) {
                     r.avant = None;
                     r.coeurs.clear();
                     r.procs.clear();
+                    r.gourmands.clear();
+                    r.procs_lus = None;
                     std::thread::park();
                     continue;
                 }
@@ -587,6 +832,31 @@ const DOUX: u32 = 0xc9b68f;
 const ENCRE: u32 = 0x2b1b0e;
 const ROUGE: u32 = 0x8e1f12;
 const LAITON: u32 = 0xb8965c;
+const CARTE: u32 = 0x070c18;
+
+// Ce que le programme dessine lui-même quand le décor ne le porte pas : aussi les places libres de `decor::zones`.
+pub const RAYON: f32 = 148.0;
+pub const CERCLAGE: f32 = 18.0;
+pub const ENREGISTREUR: [f32; 4] = [750.0, 636.0, 1825.0, 890.0];
+pub const VITRE: [f32; 4] = [776.0, 1007.0, 1800.0, 1216.0];
+
+/// D'où viennent les cadrans, l'enregistreur et la vitre.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Habit {
+    /// Du décor ; sur un fond sans cadrans, crème et laiton.
+    Origine,
+    /// Du thème, qui n'est pas livré : fond de la carte, encre du texte, cerclage de la bordure. Vrai : carte claire.
+    Theme(bool),
+}
+
+/// Des textes trop peu contrastés sur la carte laissent l'habit d'origine, toujours lisible.
+fn habit(dessines: bool, livre: bool, couleurs: [u32; 5]) -> Habit {
+    if dessines && !livre && lisibles(couleurs) {
+        Habit::Theme(contraste(couleurs[4], 0xffffff) < contraste(couleurs[4], 0))
+    } else {
+        Habit::Origine
+    }
+}
 // Encres de l'enregistreur.
 const E_CPU: u32 = 0xa3261a;
 const E_GPU: u32 = 0x1f4e8c;
@@ -614,7 +884,11 @@ pub struct Cible {
     cache: Option<(ID2D1BitmapRenderTarget, Cle)>,
     /// Variante sombre des cadrans et de l'enregistreur.
     pub sombre: bool,
+    pub choix: Choix,
     fond: Option<ID2D1Bitmap>,
+    /// Le programme dessine lui-même cadrans, enregistreur et vitre : sans décor, ou à la demande du thème.
+    dessines: bool,
+    habit: Habit,
     solide: ID2D1SolidColorBrush,
     trait_rond: ID2D1StrokeStyle,
     vue: u64,
@@ -625,8 +899,8 @@ pub struct Cible {
     depart: Instant,
 }
 
-/// Génération des mesures, programmes, variante sombre, anglais, noms masqués.
-type Cle = (u64, bool, bool, bool, bool);
+/// Génération des mesures, programmes, variante sombre, anglais, noms masqués, choix, nuages.
+type Cle = (u64, bool, bool, bool, bool, Choix, crate::effets::Fond);
 
 fn masque() -> bool {
     commun::MASQUE.load(Ordering::Relaxed)
@@ -729,6 +1003,21 @@ fn echelle(o: f64) -> f32 {
     ((o.max(1e3) / 1e3).log10() / (125e6f64 / 1e3).log10()).clamp(0.0, 1.0) as f32
 }
 
+/// Les traits d'une courbe, d'un relevé au suivant. Un trou (page masquée, veille) n'est pas relié.
+fn relier(points: &[(Instant, Vector2)]) -> Vec<[Vector2; 2]> {
+    points.windows(2).filter(|p| p[1].0.duration_since(p[0].0).as_secs_f32() < 12.0).map(|p| [p[0].1, p[1].1]).collect()
+}
+
+/// En combien de paquets répartir des traits qui se suivent pour que ceux d'un même paquet ne se touchent pas :
+/// l'encre se superpose alors aux jointures comme avec des traits posés un par un.
+fn paquets(v: &[[Vector2; 2]], ep: f32) -> usize {
+    let mut longs: Vec<f32> = v.iter().map(|[a, b]| (b.X - a.X).hypot(b.Y - a.Y)).collect();
+    longs.sort_by(f32::total_cmp);
+    // Parmi les plus courts, sans se régler sur un relevé isolé.
+    let court = longs.get(longs.len() / 10).copied().unwrap_or(ep).max(0.1);
+    ((ep / court).ceil() as usize + 1).min(12)
+}
+
 impl Cible {
     pub unsafe fn creer(factory: &ID2D1Factory, hwnd: HWND, w: u32, h: u32) -> Result<Cible> {
         let rtp = D2D1_RENDER_TARGET_PROPERTIES {
@@ -755,12 +1044,18 @@ impl Cible {
             dashStyle: D2D1_DASH_STYLE_SOLID,
             dashOffset: 0.0,
         };
+        let fond = commun::image_theme(&rt, "perfs");
+        let theme = commun::courant();
+        let dessines = fond.is_none() || theme.cadrans_dessines;
         Ok(Cible {
-            fond: commun::image_theme(&rt, "perfs"),
+            fond,
+            dessines,
+            habit: habit(dessines, theme.livre, theme.couleurs),
             solide: rt.CreateSolidColorBrush(&col(0xffffff, 1.0), None)?,
             trait_rond: factory.CreateStrokeStyle(&style, None)?,
             cache: None,
             sombre: false,
+            choix: Choix::DEFAUT,
             rt,
             vue: 0,
             aiguilles: [(0.0, 0.0); 3],
@@ -787,10 +1082,32 @@ impl Cible {
 
     #[allow(clippy::too_many_arguments)]
     unsafe fn t(&self, s: &str, fam: usize, gras: i32, taille: f32, x: f32, y: f32, larg: f32, c: u32, al: Aligne) {
-        if c == CREME || c == DOUX {
-            texte(&self.rt, self.couleur(0x000000, 0.7), s, fam, gras, taille, x + 2.0, y + 2.0, larg, al, false);
+        // Pas d'ombre noire sous un texte foncé.
+        if (c == CREME || c == DOUX) && self.habit != Habit::Theme(true) {
+            return commun::texte_ombre(&self.rt, &self.solide, col(0x000000, 0.7), col(c, 1.0), s, fam, gras, taille, x, y, larg, al);
         }
         texte(&self.rt, self.couleur(c, 1.0), s, fam, gras, taille, x, y, larg, al, false);
+    }
+
+    /// Fond et encre des cadrans et de l'enregistreur, et s'il leur faut des courbes claires. L'habit du thème passe
+    /// avant « Cadrans sombres » : son encre est faite pour sa carte.
+    fn papier(&self) -> (u32, u32, bool) {
+        match self.habit {
+            Habit::Theme(claire) => (CARTE, CREME, !claire),
+            Habit::Origine => (0xf1e8d0, if self.sombre { CREME } else { ENCRE }, self.sombre),
+        }
+    }
+
+    /// Une couleur vive de la vitre, plus foncée si la carte du thème est claire.
+    fn vive(&self, c: u32, foncee: u32) -> u32 {
+        if self.habit == Habit::Theme(true) { foncee } else { c }
+    }
+
+    /// Le contour aux couleurs du thème d'un cadre que le décor ne porte pas.
+    unsafe fn cercler(&self, [g, h, d, b]: [f32; 4]) {
+        if self.habit != Habit::Origine {
+            self.rt.DrawRectangle(&rect(g, h, d, b), self.couleur(LAITON, 1.0), 4.0, None);
+        }
     }
 
     unsafe fn disque(&self, x: f32, y: f32, r: f32, c: u32, a: f32) {
@@ -799,6 +1116,28 @@ impl Cible {
 
     unsafe fn ligne(&self, a: (f32, f32), b: (f32, f32), c: u32, al: f32, ep: f32) {
         self.rt.DrawLine(pt(a.0, a.1), pt(b.0, b.1), self.couleur(c, al), ep, Some(&self.trait_rond));
+    }
+
+    /// Des traits qui ne se touchent pas, comme autant de `ligne`, mais en un seul appel.
+    unsafe fn traits(&self, v: impl Iterator<Item = [Vector2; 2]>, c: u32, al: f32, ep: f32) {
+        let Ok(geo) = self.rt.GetFactory().and_then(|f| f.CreatePathGeometry()) else { return };
+        let Ok(sink) = geo.Open() else { return };
+        for [a, b] in v {
+            sink.BeginFigure(a, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddLine(b);
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        }
+        if sink.Close().is_ok() {
+            self.rt.DrawGeometry(&geo, self.couleur(c, al), ep, Some(&self.trait_rond));
+        }
+    }
+
+    /// Des traits qui se suivent, l'un sur le bout de l'autre : en paquets, pour que les bouts se superposent toujours.
+    unsafe fn suite(&self, v: &[[Vector2; 2]], c: u32, al: f32, ep: f32) {
+        let n = paquets(v, ep);
+        for k in 0..n.min(v.len()) {
+            self.traits(v.iter().skip(k).step_by(n).copied(), c, al, ep);
+        }
     }
 
     unsafe fn rectangle(&self, l: f32, t: f32, r: f32, b: f32, c: u32, a: f32) {
@@ -821,13 +1160,13 @@ impl Cible {
 
     /// Grand cadran : graduations sur 240 degrés (elles tombent sur celles du décor), chiffres, titre et valeur dessous.
     unsafe fn cadran(&self, x: f32, y: f32, c: &Cadran) {
-        let r = 148.0;
-        let encre = if self.sombre { CREME } else { ENCRE };
-        if self.fond.is_none() {
-            self.disque(x, y, r + 18.0, LAITON, 1.0);
-            self.disque(x, y, r, 0xf1e8d0, 1.0);
+        let r = RAYON;
+        let (papier, encre, _) = self.papier();
+        if self.dessines {
+            self.disque(x, y, r + CERCLAGE, LAITON, 1.0);
+            self.disque(x, y, r, papier, 1.0);
         }
-        if self.sombre {
+        if self.sombre && self.habit == Habit::Origine {
             self.disque(x, y, r + 4.0, 0x0b1322, 0.96);
         }
         let pos = |v: f32, d: f32| {
@@ -835,16 +1174,22 @@ impl Cible {
             (x + d * a.cos(), y + d * a.sin())
         };
         // Arc rouge au-delà de 85 %.
-        for i in 0..24 {
+        let point = |v: f32, d: f32| {
+            let p = pos(v, d);
+            pt(p.0, p.1)
+        };
+        let arc: [[Vector2; 2]; 24] = std::array::from_fn(|i| {
             let a = 0.85 + 0.15 * i as f32 / 24.0;
-            self.ligne(pos(a, r * 0.91), pos(a + 0.15 / 24.0, r * 0.91), 0xc0392b, 0.55, r * 0.07);
-        }
-        for i in 0..=40 {
-            let v = i as f32 / 40.0;
-            let grand = i % 10 == 0;
-            let moyen = i % 5 == 0;
-            let dedans = if grand { 0.80 } else if moyen { 0.85 } else { 0.89 };
-            self.ligne(pos(v, r * dedans), pos(v, r * 0.95), encre, 0.8, if grand { 3.4 } else { 1.4 });
+            [point(a, r * 0.91), point(a + 0.15 / 24.0, r * 0.91)]
+        });
+        self.suite(&arc, 0xc0392b, 0.55, r * 0.07);
+        for grands in [false, true] {
+            let v = (0..=40).filter(|i| (i % 10 == 0) == grands).map(|i| {
+                let v = i as f32 / 40.0;
+                let dedans = if grands { 0.80 } else if i % 5 == 0 { 0.85 } else { 0.89 };
+                [point(v, r * dedans), point(v, r * 0.95)]
+            });
+            self.traits(v, encre, 0.8, if grands { 3.4 } else { 1.4 });
         }
         for (i, n) in c.reperes.iter().enumerate() {
             // Les repères longs (« 100M ») rentrent un peu, pour ne pas toucher leur trait.
@@ -859,7 +1204,8 @@ impl Cible {
     }
 
     unsafe fn aiguille(&self, x: f32, y: f32, v: Option<f32>) {
-        let r = 148.0;
+        let r = RAYON;
+        let rouge = if self.papier().2 && self.habit != Habit::Origine { 0xff6a5a } else { ROUGE };
         let pos = |v: f32, d: f32| {
             let a = (150.0 + 240.0 * v).to_radians();
             (x + d * a.cos(), y + d * a.sin())
@@ -870,8 +1216,8 @@ impl Cible {
             let queue = pos(v, -r * 0.10);
             crate::controle::aiguille(&self.rt, x, y, r * 0.76, r * 0.10, (150.0, 390.0));
             self.ligne((queue.0 + 5.0, queue.1 + 8.0), (bout.0 + 5.0, bout.1 + 8.0), 0x000000, 0.18, 6.0);
-            self.ligne(queue, pos(v, r * 0.34), ROUGE, 1.0, 7.0);
-            self.ligne(pos(v, r * 0.30), bout, ROUGE, 1.0, 3.4);
+            self.ligne(queue, pos(v, r * 0.34), rouge, 1.0, 7.0);
+            self.ligne(pos(v, r * 0.30), bout, rouge, 1.0, 3.4);
             self.disque(x, y, 13.0, 0x6d5130, 1.0);
             self.disque(x, y, 8.0, 0xd9bd86, 1.0);
             self.disque(x - 2.0, y - 2.0, 2.5, 0xfff4d6, 0.9);
@@ -881,11 +1227,13 @@ impl Cible {
     /// L'enregistreur : les cinq dernières minutes.
     unsafe fn enregistreur(&self, m: &Mesure, h: &[Point], choix: [Jauge; 3]) {
         let (l, r, haut, bas) = (826.0f32, 1780.0f32, 704.0f32, 836.0f32);
-        let encre = if self.sombre { CREME } else { ENCRE };
-        if self.fond.is_none() {
-            self.rectangle(750.0, 636.0, 1825.0, 890.0, 0xf1e8d0, 1.0);
+        let (papier, encre, nuit) = self.papier();
+        if self.dessines {
+            let [g, h, d, b] = ENREGISTREUR;
+            self.rectangle(g, h, d, b, papier, 1.0);
+            self.cercler(ENREGISTREUR);
         }
-        if self.sombre {
+        if self.sombre && self.habit == Habit::Origine {
             self.rectangle(750.0, 637.0, 1826.0, 889.0, 0x0b1322, 0.96);
         }
         crate::controle::cadre(&self.rt, [746.0, 634.0, 1830.0, 891.0]);
@@ -904,53 +1252,71 @@ impl Cible {
             self.t(&n, SANS, 400, 24.0, x, bas + 14.0, 140.0, encre, if i == 0 { Aligne::Droite } else { Aligne::Centre });
         }
         let series = courbes(choix);
+        let place = |i: usize| if series.len() == 4 { [770.0, 1022.0, 1328.0, 1544.0][i] } else { 776.0 + 350.0 * i as f32 };
         for (i, &j) in series.iter().enumerate() {
-            let x = if series.len() == 4 { [770.0, 1022.0, 1328.0, 1544.0][i] } else { 776.0 + 350.0 * i as f32 };
+            let x: f32 = place(i);
             let c = cadran_de(j, m);
-            self.ligne((x, 668.0), (x + 22.0, 668.0), teinte_courbe(j, self.sombre), 1.0, 5.0);
-            self.t(&format!("{} {}", c.titre, c.valeur), SERIF, 600, 24.0, x + 30.0, 652.0, 290.0, encre, Aligne::Gauche);
+            self.ligne((x, 668.0), (x + 22.0, 668.0), teinte_courbe(j, nuit), 1.0, 5.0);
+            // Jusqu'à la légende suivante. Le texte est déjà à sa taille minimale : le titre cède, pas le chiffre.
+            let larg = if i + 1 < series.len() { place(i + 1) - x - 38.0 } else { 1786.0 - x };
+            let mut s = format!("{} {}", c.titre, c.valeur);
+            for n in (4..c.titre.chars().count()).rev() {
+                if commun::mesure(&s, SERIF, 600, 24.0, 100_000.0, false).0 <= larg {
+                    break;
+                }
+                s = format!("{} {}", court(&c.titre, n), c.valeur);
+            }
+            self.t(&s, SERIF, 600, commun::ajuste(&s, SERIF, 600, 24.0, larg), x + 30.0, 652.0, larg, encre, Aligne::Gauche);
         }
         let maintenant = Instant::now();
         // Le processeur en dernier, par-dessus les autres.
         for &j in series.iter().rev() {
-            let c = teinte_courbe(j, self.sombre);
-            let mut avant: Option<(f32, f32, Instant)> = None;
-            for p in h {
-                let Some(v) = p.valeur(j) else { continue };
-                let age = maintenant.duration_since(p.quand).as_secs_f32();
-                let x = r - (r - l) * (age / MEMOIRE_S).min(1.0);
-                let y = bas - (bas - haut) * (v / 100.0).clamp(0.0, 1.0);
-                if let Some((ax, ay, q)) = avant {
-                    // Un trou (page masquée, veille) n'est pas relié.
-                    if p.quand.duration_since(q).as_secs_f32() < 12.0 {
-                        self.ligne((ax, ay), (x, y), c, 0.9, if j == Jauge::Processeur { 2.8 } else { 2.2 });
-                    }
-                }
-                avant = Some((x, y, p.quand));
-            }
-            if let Some((x, y, _)) = avant {
-                self.disque(x, y, 4.5, c, 1.0);
+            let c = teinte_courbe(j, nuit);
+            let points: Vec<(Instant, Vector2)> = h
+                .iter()
+                .filter_map(|p| {
+                    let v = p.valeur(j)?;
+                    let age = maintenant.duration_since(p.quand).as_secs_f32();
+                    Some((p.quand, pt(r - (r - l) * (age / MEMOIRE_S).min(1.0), bas - (bas - haut) * (v / 100.0).clamp(0.0, 1.0))))
+                })
+                .collect();
+            self.suite(&relier(&points), c, 0.9, if j == Jauge::Processeur { 2.8 } else { 2.2 });
+            if let Some((_, p)) = points.last() {
+                self.disque(p.X, p.Y, 4.5, c, 1.0);
             }
         }
     }
 
     /// Un disque : sa barre de remplissage, orange s'il est presque plein.
     unsafe fn jauge(&self, x0: f32, x1: f32, y: f32, h: f32, pris: f32) {
-        self.rectangle(x0, y, x1, y + h, 0xffffff, 0.12);
-        self.rectangle(x0, y, x0 + (x1 - x0) * pris, y + h, if pris > 0.9 { 0xff8a3c } else { 0xd8a34a }, 1.0);
+        self.rectangle(x0, y, x1, y + h, self.vive(0xffffff, 0x000000), 0.12);
+        let c = if pris > 0.9 { self.vive(0xff8a3c, E_CPU) } else { self.vive(0xd8a34a, E_TEMP) };
+        self.rectangle(x0, y, x0 + (x1 - x0) * pris, y + h, c, 1.0);
     }
 
     /// Voyant d'activité.
     unsafe fn voyant(&self, x: f32, y: f32, activite: f32) {
-        self.disque(x, y, 6.0, 0xffc861, 0.12 + 0.88 * (activite / 60.0).min(1.0));
+        self.disque(x, y, 6.0, self.vive(0xffc861, E_TEMP), 0.12 + 0.88 * (activite / 60.0).min(1.0));
     }
 
     /// Les disques, dans la partie gauche de la vitre, disposés selon leur nombre.
     unsafe fn disques(&self, d: &[Disque]) {
-        let (vus, autres) = montres(d, &systeme());
-        let couleur = |d: &Disque| if d.pris() > 0.9 { 0xffa040 } else { CREME };
+        let d = self.choix.retenus(d);
+        let (vus, autres) = montres(&d, &systeme());
+        let couleur = |d: &Disque| if d.pris() > 0.9 { self.vive(0xffa040, E_CPU) } else { CREME };
         let libre = |d: &Disque| format!("{} {}", volume(d.libre), tr("free", "libres"));
-        let nom = |d: &Disque| if d.nom.is_empty() || masque() { tr("Local disk", "Disque local").into() } else { court(&d.nom, 18) };
+        let perso = |d: &Disque| Some(self.choix.nom(&d.lettre)).filter(|n| !n.is_empty() && !masque());
+        let nom = |d: &Disque| {
+            perso(d).unwrap_or_else(|| if d.nom.is_empty() || masque() { tr("Local disk", "Disque local").into() } else { court(&d.nom, 18) })
+        };
+        // Dès trois disques : la lettre, ou le nom court, pour lequel les barres se raccourcissent.
+        let nommes = vus.iter().any(|d| perso(d).is_some());
+        let repere = |d: &Disque, taille: f32, y: f32| {
+            let s = perso(d).unwrap_or_else(|| d.lettre.clone());
+            let larg = if nommes { 144.0 } else { taille * 1.8 };
+            let taille = if nommes { commun::ajuste(&s, SERIF, 700, taille, larg) } else { taille };
+            self.t(&s, SERIF, 700, taille, 790.0, y, larg, CREME, Aligne::Gauche);
+        };
         match vus.len() {
             1 => {
                 let d = vus[0];
@@ -973,8 +1339,8 @@ impl Cible {
             3 => {
                 for (i, d) in vus.iter().enumerate() {
                     let y = 1020.0 + 66.0 * i as f32;
-                    self.t(&d.lettre, SERIF, 700, 34.0, 790.0, y, 60.0, CREME, Aligne::Gauche);
-                    self.jauge(850.0, 1040.0, y + 14.0, 18.0, d.pris());
+                    repere(d, 34.0, y);
+                    self.jauge(if nommes { 946.0 } else { 850.0 }, 1040.0, y + 14.0, 18.0, d.pris());
                     self.voyant(1060.0, y + 23.0, d.activite);
                     self.t(&libre(d), SANS, 400, 28.0, 1266.0, y + 4.0, 190.0, couleur(d), Aligne::Droite);
                 }
@@ -982,8 +1348,8 @@ impl Cible {
             _ => {
                 for (i, d) in vus.iter().enumerate() {
                     let y = 1016.0 + 39.0 * i as f32;
-                    self.t(&d.lettre, SERIF, 700, 27.0, 790.0, y - 4.0, 50.0, CREME, Aligne::Gauche);
-                    self.jauge(842.0, 1076.0, y + 9.0, 10.0, d.pris());
+                    repere(d, 27.0, y - 4.0);
+                    self.jauge(if nommes { 946.0 } else { 842.0 }, 1076.0, y + 9.0, 10.0, d.pris());
                     self.voyant(1095.0, y + 14.0, d.activite);
                     self.t(&libre(d), SANS, 400, 24.0, 1268.0, y - 1.0, 162.0, couleur(d), Aligne::Droite);
                 }
@@ -999,34 +1365,54 @@ impl Cible {
     /// La vitre du bas : disques à gauche, réseau et mémoires à droite.
     unsafe fn vitre(&self, m: &Mesure, h: &[Point], programmes: bool) {
         // Fond des textes : le décor passe derrière et brouillait les lettres.
-        self.rectangle(776.0, 1007.0, 1800.0, 1216.0, 0x0b1322, 0.78);
+        let [gauche, dessus, droite, dessous] = VITRE;
+        let (fond, voile) = if self.habit == Habit::Origine { (0x0b1322, 0.78) } else { (CARTE, 0.92) };
+        self.rectangle(gauche, dessus, droite, dessous, fond, voile);
+        self.cercler(VITRE);
         crate::controle::cadre(&self.rt, [748.0, 995.0, 1828.0, 1229.0]);
-        crate::controle::cadre(&self.rt, [776.0, 1007.0, 1800.0, 1216.0]);
+        crate::controle::cadre(&self.rt, VITRE);
         self.disques(&m.disques);
         self.ligne((1293.0, 1022.0), (1293.0, 1203.0), LAITON, 0.6, 1.5);
 
         let maintenant = Instant::now();
-        if let Some(reseau) = m.reseau {
-            for (k, nom, v, c) in [(0usize, tr("↓ Down", "↓ Reçu"), reseau.0, 0x6fc3ffu32), (1, tr("↑ Up", "↑ Envoyé"), reseau.1, 0xffc861)] {
-                let y = 1012.0 + 48.0 * k as f32;
+        let programmes = programmes && !masque();
+        let (avec_reseau, memoires) = self.choix.droite(m.reseau.is_some(), programmes);
+        // Sans les mémoires, les deux lignes du réseau s'aèrent.
+        let (haut, ecart) = match (memoires, programmes) {
+            (true, _) => (1012.0, 48.0),
+            (false, true) => (1024.0, 64.0),
+            (false, false) => (1034.0, 82.0),
+        };
+        if let Some(reseau) = m.reseau.filter(|_| avec_reseau) {
+            for (k, nom, v, c) in [(0usize, tr("↓ Down", "↓ Reçu"), reseau.0, self.vive(0x6fc3ff, E_GPU)), (1, tr("↑ Up", "↑ Envoyé"), reseau.1, self.vive(0xffc861, E_TEMP))] {
+                let y = haut + ecart * k as f32;
                 self.t(nom, SERIF, 600, 25.0, 1318.0, y + 6.0, 140.0, CREME, Aligne::Gauche);
                 self.t(&debit(v), SANS, 700, 27.0, 1590.0, y + 4.0, 170.0, CREME, Aligne::Droite);
-                let mut avant: Option<(f32, f32, Instant)> = None;
-                for p in h {
-                    let age = maintenant.duration_since(p.quand).as_secs_f32();
-                    let x = 1786.0 - 178.0 * (age / MEMOIRE_S).min(1.0);
-                    let yy = y + 40.0 - 36.0 * echelle(if k == 0 { p.reseau.0 } else { p.reseau.1 });
-                    if let Some((ax, ay, q)) = avant {
-                        if p.quand.duration_since(q).as_secs_f32() < 12.0 {
-                            self.ligne((ax, ay), (x, yy), c, 0.95, 2.0);
-                        }
-                    }
-                    avant = Some((x, yy, p.quand));
-                }
+                let points: Vec<(Instant, Vector2)> = h
+                    .iter()
+                    .map(|p| {
+                        let age = maintenant.duration_since(p.quand).as_secs_f32();
+                        let yy = y + 40.0 - 36.0 * echelle(if k == 0 { p.reseau.0 } else { p.reseau.1 });
+                        (p.quand, pt(1786.0 - 178.0 * (age / MEMOIRE_S).min(1.0), yy))
+                    })
+                    .collect();
+                self.suite(&relier(&points), c, 0.95, 2.0);
             }
         }
         // Sans réseau, les lignes restantes prennent la place.
-        let (y, pas, taille) = if m.reseau.is_some() { (1104.0, 33.0, 24.0) } else { (1030.0, 60.0, 32.0) };
+        let (y, pas, taille) = if avec_reseau { (1104.0, 33.0, 24.0) } else { (1030.0, 60.0, 32.0) };
+        if !memoires {
+            if programmes && avec_reseau {
+                self.programmes(m, 1165.0);
+            } else if programmes {
+                // Seuls : un par ligne.
+                for (i, (n, c, _)) in m.programmes.iter().take(3).enumerate() {
+                    let s = format!("{} {}", court(n, 20), pc(*c));
+                    self.t(&s, SANS, 400, commun::ajuste(&s, SANS, 400, 32.0, 466.0), 1318.0, 1030.0 + 60.0 * i as f32, 466.0, CREME, Aligne::Gauche);
+                }
+            }
+            return;
+        }
         let ram = format!("{} {} / {} {}", tr("Memory", "Mémoire"), nombre(go(m.ram.0), 1), nombre(go(m.ram.1), 0), tr("GB", "Go"));
         let ram = m.temp_cpu.as_ref().map_or(ram.clone(), |t| format!("{ram} · CPU {t}"));
         self.t(&ram, SANS, 400, commun::ajuste(&ram, SANS, 400, taille, 466.0), 1318.0, y, 466.0, CREME, Aligne::Gauche);
@@ -1043,25 +1429,29 @@ impl Cible {
             (None, None) => format!("{} {}", tr("Up for", "Allumé depuis"), duree(m.allume)),
         };
         self.t(&ligne, SANS, 400, commun::ajuste(&ligne, SANS, 400, taille, 466.0), 1318.0, y + pas, 466.0, CREME, Aligne::Gauche);
-        if programmes && !masque() {
-            // Autant de programmes qu'il en tient sur la ligne.
-            let mut s = String::new();
-            for (n, c, _) in m.programmes.iter().take(3) {
-                let un = format!("{} {}", court(n, 14), pc(*c));
-                let plus = if s.is_empty() { un } else { format!("{s} · {un}") };
-                if commun::mesure(&plus, SANS, 400, 24.0, 100_000.0, false).0 > 466.0 {
-                    break;
-                }
-                s = plus;
-            }
-            self.t(&s, SANS, 400, 24.0, 1318.0, y + 2.0 * pas, 466.0, DOUX, Aligne::Gauche);
+        if programmes {
+            self.programmes(m, y + 2.0 * pas);
         }
+    }
+
+    /// Autant de programmes qu'il en tient sur la ligne.
+    unsafe fn programmes(&self, m: &Mesure, y: f32) {
+        let mut s = String::new();
+        for (n, c, _) in m.programmes.iter().take(3) {
+            let un = format!("{} {}", court(n, 14), pc(*c));
+            let plus = if s.is_empty() { un } else { format!("{s} · {un}") };
+            if commun::mesure(&plus, SANS, 400, 24.0, 100_000.0, false).0 > 466.0 {
+                break;
+            }
+            s = plus;
+        }
+        self.t(&s, SANS, 400, 24.0, 1318.0, y, 466.0, DOUX, Aligne::Gauche);
     }
 
     /// La montre de gousset du décor donne l'heure.
     unsafe fn montre(&self) {
-        // Ce décor n'a pas de montre : un carnet est à sa place.
-        if commun::theme() == "topographie" {
+        // Ni sans cadrans dans le décor, ni sur celui-là, qui a un carnet à la place : des aiguilles flotteraient seules.
+        if self.dessines || commun::theme() == "topographie" {
             return;
         }
         let h = crate::heure_locale();
@@ -1094,10 +1484,10 @@ impl Cible {
     }
 
     /// Les trois cadrans, de gauche à droite.
-    const CADRANS: [(f32, f32); 3] = [(888.0, 378.0), (1287.0, 376.0), (1686.0, 378.0)];
+    pub const CADRANS: [(f32, f32); 3] = [(888.0, 378.0), (1287.0, 376.0), (1686.0, 378.0)];
 
     unsafe fn planche(&mut self, m: &Mesure, programmes: bool) {
-        let choix = choisir(m);
+        let choix = self.choix.jauges(m);
         for (i, (j, (x, y))) in choix.into_iter().zip(Self::CADRANS).enumerate() {
             let cadran = cadran_de(j, m);
             self.cibles[i] = cadran.aiguille.clamp(0.0, 1.0);
@@ -1121,7 +1511,7 @@ impl Cible {
 
     /// Décor, cadrans, courbes et textes : ils ne changent qu'avec les mesures, on les garde en image.
     unsafe fn composer(&mut self, m: Option<&Mesure>, programmes: bool, pose: &Matrix3x2) -> Option<ID2D1Bitmap> {
-        let cle = (self.vue, programmes, self.sombre, anglais(), masque());
+        let cle = (self.vue, programmes, self.sombre, anglais(), masque(), self.choix, crate::effets::cle());
         if let Some((c, k)) = &self.cache {
             if *k == cle {
                 return c.GetBitmap().ok();
@@ -1142,6 +1532,9 @@ impl Cible {
         if let Some(f) = &self.fond {
             commun::decor_cadre(&self.rt, f);
         }
+        let s = self.rt.GetSize();
+        // Cinq secondes au plus entre deux mesures.
+        crate::effets::fond(&self.rt, &self.solide, s.width, s.height, 5.0);
         self.rt.SetTransform(pose);
         match m {
             Some(m) => self.planche(m, programmes),
@@ -1196,7 +1589,19 @@ impl Cible {
 }
 
 /// Les profils d'essai de `--apercu ... --cas <nom>`.
-pub const CAS: [&str; 5] = ["complet", "portable", "bureau", "station", "minimal"];
+pub const CAS: [&str; 6] = ["complet", "portable", "bureau", "station", "minimal", "choisi"];
+
+/// Les réglages d'un profil d'essai : automatiques, sauf « choisi » (le PC « complet », disques et cadrans choisis).
+pub fn choix_essai(nom: &str) -> Choix {
+    let mut c = Choix::DEFAUT;
+    if nom == "choisi" {
+        c.masques = bit("G");
+        c.nommer("E", "Jeux");
+        c.nommer("F", "Photos");
+        c.cadrans = [None, Some(Jauge::Memoire), Some(Jauge::Reseau)];
+    }
+    c
+}
 
 fn cas(nom: &str) -> Mesure {
     const GO: u64 = 1 << 30;
@@ -1296,6 +1701,7 @@ mod tests {
             ("bureau", [Processeur, Carte, Memoire]),
             ("station", [Processeur, Carte, TempCarte]),
             ("minimal", [Processeur, Memoire, Disque]),
+            ("choisi", [Processeur, Carte, TempCarte]),
         ];
         assert_eq!(attendu.map(|a| a.0), CAS);
         for (nom, choix) in attendu {
@@ -1309,6 +1715,21 @@ mod tests {
     }
 
     #[test]
+    fn habit_du_theme() {
+        let nuit = [0xb0d0ff, 0xf0f4ff, 0xa0b0c8, 0x4060a0, 0x0a1020];
+        let jour = [0x203040, 0x101820, 0x303840, 0x806040, 0xf0ead8];
+        assert_eq!((habit(true, false, nuit), habit(true, false, jour)), (Habit::Theme(false), Habit::Theme(true)));
+        // Un thème livré, ou dont l'image porte ses cadrans, ne change pas ; des couleurs illisibles non plus.
+        assert_eq!((habit(true, true, nuit), habit(false, false, nuit)), (Habit::Origine, Habit::Origine));
+        assert_eq!(habit(true, false, [0x203040, 0x203040, 0x203040, 0, 0x0a1020]), Habit::Origine);
+        for j in Jauge::TOUTES {
+            for (carte, claires) in [(nuit[4], true), (jour[4], false)] {
+                assert!(contraste(teinte_courbe(j, claires), carte) >= 3.0, "{j:?} {carte:x}");
+            }
+        }
+    }
+
+    #[test]
     fn au_dela_de_cinq_disques_le_systeme_et_les_plus_remplis() {
         let m = cas("station");
         let (vus, autres) = montres(&m.disques, "C:");
@@ -1316,6 +1737,79 @@ mod tests {
         assert_eq!(vus[0].lettre, "C:");
         assert_eq!(vus[1].lettre, "J:"); // presque plein
         assert_eq!(montres(&cas("complet").disques, "C:").1, 0);
+    }
+
+    #[test]
+    fn sans_choix_la_page_ne_change_pas() {
+        let c = Choix::DEFAUT;
+        for nom in CAS {
+            let m = cas(nom);
+            assert_eq!(c.jauges(&m), choisir(&m), "{nom}");
+            assert_eq!(c.retenus(&m.disques).len(), m.disques.len());
+            assert_eq!(c.droite(m.reseau.is_some(), true), (m.reseau.is_some(), true));
+        }
+    }
+
+    #[test]
+    fn un_disque_debranche_disparait_puis_revient() {
+        let tous = cas("complet").disques;
+        let lettres = |v: Vec<Disque>| v.into_iter().map(|d| d.lettre).collect::<String>();
+        let mut c = Choix::DEFAUT;
+        for l in ["D:", "F:", "G:"] {
+            c.cocher(&tous, l, false);
+        }
+        assert_eq!(lettres(c.retenus(&tous)), "C:E:");
+        let sans_e: Vec<Disque> = tous.iter().filter(|d| d.lettre != "E:").cloned().collect();
+        assert_eq!(lettres(c.retenus(&sans_e)), "C:");
+        // Le dernier disque montré ne se décoche pas.
+        c.cocher(&sans_e, "C:", false);
+        assert_eq!(lettres(c.retenus(&sans_e)), "C:");
+        // Un disque décoché puis débranché reste décoché à son retour ; un disque neuf apparaît.
+        c.cocher(&tous, "E:", false);
+        c.cocher(&sans_e, "D:", true);
+        assert_eq!(lettres(c.retenus(&tous)), "C:D:");
+        let mut neuf = tous.clone();
+        neuf.push(Disque { lettre: "H:".into(), ..Default::default() });
+        assert_eq!(lettres(c.retenus(&neuf)), "C:D:H:");
+    }
+
+    #[test]
+    fn jauge_absente_ou_en_double() {
+        use Jauge::*;
+        let mut c = Choix::DEFAUT;
+        c.cadrans = [Some(TempCarte), None, None];
+        assert_eq!(c.jauges(&cas("portable")), [Processeur, Carte, Memoire]);
+        assert_eq!(c.jauges(&cas("complet")), [TempCarte, Carte, Processeur]);
+        c.cadrans = [Some(Memoire), Some(Memoire), None];
+        assert_eq!(c.jauges(&cas("complet")), [Memoire, Carte, TempCarte]);
+        c.regler_cadran(2, Some(Memoire));
+        assert_eq!(c.cadrans, [None, None, Some(Memoire)]);
+    }
+
+    #[test]
+    fn la_vitre_n_est_jamais_vide() {
+        let c = Choix { reseau: false, memoires: false, ..Choix::DEFAUT };
+        assert_eq!(c.droite(true, false), (true, true));
+        assert_eq!(c.droite(true, true), (false, false));
+        assert_eq!(Choix { memoires: false, ..Choix::DEFAUT }.droite(false, false), (false, true));
+    }
+
+    #[test]
+    fn choix_ecrits_puis_relus_et_valeurs_abimees() {
+        let relire = |t: &str| {
+            let mut c = Choix::DEFAUT;
+            for (k, v) in t.lines().filter_map(|l| l.split_once('=')) {
+                c.lire(k, v.trim());
+            }
+            c
+        };
+        let mut c = choix_essai("choisi");
+        c.nommer("C", " a=b\r\nperf_reseau=0 et la suite ");
+        assert_eq!(c.nom("C:"), "a=bperf_rese");
+        c.memoires = false;
+        assert!(relire(&c.ecrire()) == c);
+        let abime = "perf_disques_masques=C?\nperf_cadrans=9,x,-1\nperf_reseau=oui\nperf_memoires=\nperf_nom_é=Jeux\nperf_nom_=x\n";
+        assert!(relire(abime) == Choix::DEFAUT);
     }
 
     #[test]
@@ -1343,6 +1837,40 @@ mod tests {
         assert_eq!(s.suivre(&inverse, t + Duration::from_secs(12)), Some(90.0));
     }
 
+    #[test]
+    fn courbe_en_paquets_sans_trait_perdu() {
+        let t = Instant::now();
+        // Un relevé toutes les 2 s, une minute de trou au milieu.
+        let points: Vec<(Instant, Vector2)> =
+            (0..20u64).map(|i| (t + Duration::from_secs(i * 2 + if i >= 10 { 60 } else { 0 }), pt(i as f32 * 6.0, 0.0))).collect();
+        let v = relier(&points);
+        assert_eq!(v.len(), 18);
+        assert!(!v.iter().any(|s| s[0].X == 54.0));
+        assert_eq!(paquets(&v, 2.8), 2);
+        let serres: Vec<[Vector2; 2]> = (0..30).map(|i| [pt(i as f32 * 1.2, 0.0), pt((i + 1) as f32 * 1.2, 0.0)]).collect();
+        let n = paquets(&serres, 2.0);
+        assert_eq!(n, 3);
+        assert!(serres[n][0].X - serres[0][1].X >= 2.0); // les bouts arrondis d'un même paquet ne se touchent pas
+        assert!(relier(&points[..1]).is_empty() && paquets(&[], 2.0) <= 12);
+    }
+
+    #[test]
+    fn une_carte_branchee_ou_debranchee_ne_fait_pas_de_pic() {
+        let avant = [(1, true, 1000, 100), (2, true, 5000, 500)];
+        assert_eq!(trafic(&avant, &[(1, true, 1300, 110), (2, true, 5000, 520)]), (300, 30));
+        assert_eq!(trafic(&avant, &[(1, true, 1300, 110)]), (300, 10));
+        assert_eq!(trafic(&avant, &[(1, true, 1300, 110), (2, true, 5000, 500), (3, true, 9_000_000, 9)]), (300, 10));
+        assert_eq!(trafic(&avant, &[(1, true, 10, 1), (2, true, 5001, 500)]), (1, 0)); // compteur remis à zéro
+    }
+
+    #[test]
+    fn relu_toutes_les_dix_secondes() {
+        let il_y_a = |s| Instant::now().checked_sub(Duration::from_secs(s));
+        assert!(!recent(None));
+        assert!(recent(il_y_a(8)));
+        assert!(!recent(il_y_a(10)));
+    }
+
     /// Lit les compteurs de Windows pour de vrai : `cargo test compteurs_gpu_reels -- --ignored --nocapture`.
     #[test]
     #[ignore]
@@ -1359,6 +1887,105 @@ mod tests {
             let cartes = charges(v.iter().map(|(n, v)| (n.as_str(), *v)));
             println!("{} compteurs, {:?} : {cartes:?}", v.len(), debut.elapsed());
             assert!(!cartes.is_empty());
+        }
+    }
+
+    /// Repère relatif, comme `cout_du_rendu` (cerveau.rs) : temps du fil appelant, sans carte graphique, puis durée de
+    /// chaque partie d'un relevé. `cargo test --release cout_des_pages -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn cout_des_pages() {
+        use crate::cerveau::tests::temps_du_fil;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        use windows::Win32::Graphics::Imaging::{GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnDemand};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        const IMAGES: u32 = 195;
+        unsafe fn par_image(mut image: impl FnMut(u32)) -> f64 {
+            // Hors mesure : le décor se charge à la première image.
+            (0..5).for_each(&mut image);
+            let debut = temps_du_fil();
+            (0..IMAGES).for_each(&mut image);
+            (temps_du_fil() - debut) / f64::from(IMAGES)
+        }
+        unsafe {
+            crate::config::sans_dossier();
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap();
+            let rtp = D2D1_RENDER_TARGET_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            commun::choisir_theme(5);
+            crate::musique::donnees_fictives(false);
+            crate::musique::pochette_fictive(std::fs::read(commun::courant().image("musique").unwrap()).unwrap());
+            donnees_fictives("complet");
+            for (w, h) in [(2560u32, 1440u32), (3840, 2160)] {
+                println!("{w} × {h}");
+                let image = commun::wic().unwrap().CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnDemand).unwrap();
+                commun::hors_ecran(factory.CreateWicBitmapRenderTarget(&image, &rtp).unwrap());
+                let mut c = crate::musique::Cible::creer(&factory, HWND::default(), w, h).unwrap();
+                // 13 images par seconde : la position affichée change toutes les 13 images.
+                let ms = par_image(|i| {
+                    if i % 13 == 0 {
+                        crate::musique::avancer_fictif();
+                    }
+                    assert!(!c.dessiner(crate::musique::TOURNE | crate::musique::AVANCEMENT, 1.0));
+                });
+                println!("Musique, disque qui tourne : {ms:.2} ms par image");
+                let mut c = Cible::creer(&factory, HWND::default(), w, h).unwrap();
+                let ms = par_image(|_| assert!(!c.dessiner(true, 1.0)));
+                println!("Performances, image ordinaire : {ms:.2} ms");
+                let ms = par_image(|_| {
+                    GENERATION.fetch_add(1, Ordering::SeqCst);
+                    assert!(!c.dessiner(true, 1.0));
+                });
+                println!("Performances, planche recomposée : {ms:.2} ms");
+            }
+
+            PROGRAMMES.store(true, Ordering::Relaxed);
+            let mut r = Releveur::new();
+            r.relever();
+            let mut parties: Vec<(&str, Vec<f64>)> = Vec::new();
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(100));
+                let mut m = Mesure::default();
+                let mut debut = Instant::now();
+                let mut noter = |nom: &'static str| {
+                    let ms = debut.elapsed().as_secs_f64() * 1000.0;
+                    match parties.iter_mut().find(|p| p.0 == nom) {
+                        Some(p) => p.1.push(ms),
+                        None => parties.push((nom, vec![ms])),
+                    }
+                    debut = Instant::now();
+                };
+                if let Some((q, _)) = r.pdh {
+                    PdhCollectQueryData(q);
+                }
+                noter("compteurs de Windows");
+                r.processeur(&mut m);
+                noter("processeur");
+                r.programmes(&mut m);
+                noter("programmes");
+                r.disques(&mut m);
+                noter("disques");
+                r.reseau(&mut m, 0.1);
+                noter("réseau");
+                let _ = r.nvml.as_ref().map(|n| n.lire());
+                noter("carte graphique (NVML)");
+                let _ = r.moteurs.map(|c| valeurs(c).len());
+                noter("carte graphique (compteurs)");
+                let _ = crate::economie::batterie();
+                noter("batterie");
+                let _ = temperature_hwinfo();
+                noter("HWiNFO");
+                r.relever();
+                noter("relevé complet");
+            }
+            for (nom, v) in parties {
+                println!("{nom} : {:.3} ms en moyenne, {:.3} au plus", v.iter().sum::<f64>() / v.len() as f64, v.iter().copied().fold(0.0, f64::max));
+            }
         }
     }
 }

@@ -80,7 +80,7 @@ pub fn activer(oui: bool) {
     if let Some(f) = FIL.get() {
         f.unpark();
     } else if oui {
-        let h = std::thread::spawn(|| loop {
+        let h = crate::commun::fil("messages", || loop {
             if !ACTIF.load(Ordering::SeqCst) {
                 std::thread::park();
                 continue;
@@ -205,9 +205,8 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, COLORREF(0x000E1B2B));
             let texte = MOT.with(|m| m.borrow().as_ref().map(|x| x.1.texte.clone())).unwrap_or_default();
-            let mut t: Vec<u16> = texte.encode_utf16().collect();
             let mut zone = RECT { left: px(16.0), top: px(12.0), right: r.right - px(16.0), bottom: r.bottom - px(10.0) };
-            DrawTextW(dc, &mut t, &mut zone, DT_WORDBREAK | DT_CENTER | DT_END_ELLIPSIS);
+            crate::fenetre::texte(dc, &texte, &mut zone, DT_WORDBREAK | DT_CENTER | DT_END_ELLIPSIS);
             SelectObject(dc, ancienne);
             SelectObject(dc, ancien_fond);
             SelectObject(dc, ancien_bord);
@@ -257,9 +256,8 @@ unsafe fn mesurer(texte: &str) -> (i32, i32) {
     let dc = GetDC(None);
     let police = police(17);
     let ancienne = SelectObject(dc, police.into());
-    let mut t: Vec<u16> = texte.encode_utf16().collect();
     let mut zone = RECT { right: l - 32, ..Default::default() };
-    DrawTextW(dc, &mut t, &mut zone, DT_WORDBREAK | DT_CENTER | DT_CALCRECT);
+    crate::fenetre::texte(dc, texte, &mut zone, DT_WORDBREAK | DT_CENTER | DT_CALCRECT);
     SelectObject(dc, ancienne);
     let _ = DeleteObject(police.into());
     ReleaseDC(None, dc);

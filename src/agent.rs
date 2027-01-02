@@ -308,7 +308,7 @@ pub unsafe fn ouvrir(principale: HWND) {
         return;
     }
     let principale = principale.0 as isize;
-    std::thread::spawn(move || {
+    crate::commun::fil("agent", move || {
         let r = unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             lancer(&cible)

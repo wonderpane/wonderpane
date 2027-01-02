@@ -3,7 +3,7 @@
 // Livrés : `images\themes\<dossier>\`. Déposés ou importés : `<données>\themes\<dossier>\`. Voir docs\Créer un thème.md.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use serde::Deserialize;
@@ -21,6 +21,8 @@ static PALETTE: [AtomicU32; 5] = [
     AtomicU32::new(COULEURS[3]),
     AtomicU32::new(COULEURS[4]),
 ];
+/// Le nom de fichier du décor de chaque page, par son numéro (`config::PAGES`).
+pub const CLES: [&str; 9] = ["", "cerveau", "suivi", "perfs", "actions", "ciel", "musique", "atelier", "horloge"];
 pub const EXTENSIONS: [&str; 4] = ["jpeg", "jpg", "png", "webp"];
 pub const MAX_TOML: u64 = 64 * 1024;
 /// Version du format `theme.toml` lue par ce programme.
@@ -42,8 +44,16 @@ pub struct Theme {
     pub auteur: String,
     pub licence: String,
     pub dossier: PathBuf,
+    /// Fourni avec le programme.
+    pub livre: bool,
+    /// Supprimé depuis le démarrage : gardé, car un rang ne change jamais, mais plus proposé.
+    retire: AtomicBool,
+    /// L'image de Performances n'a pas de cadrans : le programme les dessine par-dessus.
+    pub cadrans_dessines: bool,
     /// Style du Cerveau (0 à 5).
     pub style: usize,
+    /// Ni livré, ni style écrit : le Cerveau prend une forme neutre aux couleurs du thème.
+    pub neutre: bool,
     /// Dossier de thème dont le costume du chat est repris.
     pub chat: String,
     pub couleurs: [u32; 5],
@@ -75,6 +85,15 @@ impl Theme {
         annonce.into_iter().chain(autres).find(|p| p.is_file())
     }
 
+    fn retire(&self) -> bool {
+        self.retire.load(Ordering::Relaxed)
+    }
+
+    /// Son dossier n'est plus là : il n'est plus proposé.
+    pub fn retirer(&self) {
+        self.retire.store(true, Ordering::Relaxed);
+    }
+
     pub fn images_annoncees(&self) -> impl Iterator<Item = &String> {
         self.images.values()
     }
@@ -98,6 +117,7 @@ struct Fichier {
     licence: String,
     style: Option<usize>,
     chat: String,
+    cadrans_dessines: bool,
     couleurs: Couleurs,
     images: HashMap<String, String>,
     zones: Zones,
@@ -173,13 +193,14 @@ fn rond(r: Option<Rond>) -> Result<Zone, String> {
 }
 
 /// Refuse ce que cette version du programme ne sait pas lire, en disant quoi faire.
-fn entete(texte: &str) -> Result<(), String> {
+/// `ce` : « Ce thème », « Ce compagnon ».
+pub fn entete(texte: &str, ce: &str) -> Result<(), String> {
     let e: Entete = toml::from_str(texte).map_err(|e| e.message().to_string())?;
     let a_jour = |quoi: String| format!("{quoi} {} {}.", tr("Update", "Mettez à jour"), crate::nom::NOM);
     match e.format {
         None => return Err(tr("the line format = 1 is missing", "la ligne format = 1 manque").into()),
         Some(f) if f > FORMAT => {
-            return Err(a_jour(format!("{} (format {f}).", tr("This theme was made for a newer version", "Ce thème est fait pour une version plus récente"))))
+            return Err(a_jour(format!("{ce} {} (format {f}).", tr("was made for a newer version", "est fait pour une version plus récente"))))
         }
         Some(f) if f < 1 => return Err(format!("format = {f} : {}", tr("unknown format", "format inconnu"))),
         _ => {}
@@ -189,20 +210,20 @@ fn entete(texte: &str) -> Result<(), String> {
     }
     let min = nouveaute::nombres(&e.version_min).ok_or_else(|| format!("version_min « {} » : {}", e.version_min, tr("expected 1.2.3", "attendu 1.2.3")))?;
     if nouveaute::nombres(nouveaute::VERSION).is_some_and(|v| v < min) {
-        return Err(a_jour(format!("{} {}.", tr("This theme needs at least version", "Ce thème demande au moins la version"), e.version_min)));
+        return Err(a_jour(format!("{ce} {} {}.", tr("needs at least version", "demande au moins la version"), e.version_min)));
     }
     Ok(())
 }
 
 /// `auteur.nom`, en minuscules sans accent, chiffres et tirets.
-fn identite_valable(id: &str) -> bool {
+pub fn identite_valable(id: &str) -> bool {
     let p: Vec<&str> = id.split('.').collect();
     id.len() <= 60 && p.len() == 2 && p.iter().all(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
 }
 
 /// Lit le texte d'un `theme.toml`. `base` : le thème livré du même dossier, pour ce qui n'est pas précisé.
 pub fn lire(texte: &str, id: &str, dossier: &Path, base: Option<usize>) -> Result<Theme, String> {
-    entete(texte)?;
+    entete(texte, tr("This theme", "Ce thème"))?;
     let f: Fichier = toml::from_str(texte).map_err(|e| e.message().to_string())?;
     if f.nom.trim().is_empty() {
         return Err(tr("the name (nom) is missing", "nom manquant").into());
@@ -246,7 +267,11 @@ pub fn lire(texte: &str, id: &str, dossier: &Path, base: Option<usize>) -> Resul
         auteur: court(f.auteur),
         licence: court(f.licence),
         dossier: dossier.into(),
+        livre: base.is_some(),
+        retire: AtomicBool::new(false),
+        cadrans_dessines: f.cadrans_dessines,
         style,
+        neutre: f.style.or(base).is_none(),
         chat: THEMES.iter().find(|t| t.0 == f.chat).map_or(THEMES[style].0, |t| t.0).into(),
         couleurs,
         images: f.images,
@@ -308,7 +333,11 @@ fn livre(rang: usize, racine: &Path) -> Theme {
         auteur: String::new(),
         licence: String::new(),
         dossier: d,
+        livre: true,
+        retire: AtomicBool::new(false),
+        cadrans_dessines: false,
         style: rang,
+        neutre: false,
         chat: id.into(),
         couleurs: COULEURS,
         images: HashMap::new(),
@@ -328,7 +357,7 @@ fn ajouter(liste: &mut Vec<&'static Theme>, racine: &Path) {
         .collect();
     noms.sort();
     for id in noms {
-        if liste.iter().any(|t| t.id.eq_ignore_ascii_case(&id)) {
+        if liste.iter().any(|t| !t.retire() && t.id.eq_ignore_ascii_case(&id)) {
             continue;
         }
         if let Some(t) = lire_dossier(&racine.join(&id), &id, None) {
@@ -362,9 +391,21 @@ fn tous() -> Vec<&'static Theme> {
     TOUS.read().map(|l| l.clone()).unwrap_or_default()
 }
 
+/// Vrai pour un thème créé ou importé, dans un vrai dossier posé directement dans `racine` : le seul qu'on peut
+/// supprimer. Chemin complet exigé : sans lui, Windows effacerait au lieu de mettre à la corbeille.
+pub fn supprimable(t: &Theme, racine: &Path) -> bool {
+    let d = &t.dossier;
+    !t.livre
+        && racine.is_absolute()
+        && d.parent() == Some(racine)
+        && d.file_name() == Some(std::ffi::OsStr::new(&t.id))
+        // Un lien mènerait ailleurs.
+        && d.symlink_metadata().is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+}
+
 /// Les thèmes proposés, avec leur rang.
 pub fn liste() -> Vec<(usize, &'static Theme)> {
-    tous().into_iter().enumerate().collect()
+    tous().into_iter().enumerate().filter(|(_, t)| !t.retire()).collect()
 }
 
 pub fn theme(rang: usize) -> &'static Theme {
@@ -377,9 +418,9 @@ pub fn rang(id: &str) -> Option<usize> {
     liste().into_iter().find(|(_, t)| t.id.eq_ignore_ascii_case(id)).map(|(i, _)| i)
 }
 
-/// Un rang utilisable : un thème inconnu rend le steampunk.
+/// Un rang utilisable : un thème inconnu ou supprimé rend le steampunk.
 pub fn valide(rang: usize) -> usize {
-    if rang < tous().len() { rang } else { 5 }
+    if tous().get(rang).is_some_and(|t| !t.retire()) { rang } else { 5 }
 }
 
 /// Les couleurs du thème courant prennent la place de celles écrites dans les pages.
@@ -416,6 +457,45 @@ mod tests {
             let mauvais = format!("format=1\nid=\"a.b\"\n{mauvais}");
             assert!(lire(&mauvais, "a", Path::new("x"), None).is_err(), "{mauvais}");
         }
+    }
+
+    #[test]
+    fn seul_un_dossier_de_theme_de_la_personne_se_supprime() {
+        let racine = std::env::temp_dir().join(format!("wp-supprimer-{}", std::process::id()));
+        std::fs::create_dir_all(racine.join("a").join("b")).unwrap();
+        let theme = |id: &str, dossier: &Path, base| lire("format=1\nid=\"moi.a\"\nnom=\"a\"", id, dossier, base).unwrap();
+        let a = racine.join("a");
+        assert!(supprimable(&theme("a", &a, None), &racine));
+        assert!(!supprimable(&theme("a", &a, Some(0)), &racine), "livré");
+        for (id, d) in [("b", a.join("b")), ("absent", racine.join("absent")), ("..", racine.join("..")), ("", racine.clone()), ("autre", a.clone())] {
+            assert!(!supprimable(&theme(id, &d, None), &racine), "{id}");
+        }
+        assert!(!supprimable(&theme("a", Path::new("themes\\a"), None), Path::new("themes")), "chemin relatif");
+        std::fs::remove_dir_all(&racine).unwrap();
+    }
+
+    #[test]
+    fn un_theme_supprime_n_est_plus_propose_et_peut_revenir() {
+        let t = |id: &str| -> &'static Theme { Box::leak(Box::new(lire("format=1\nid=\"moi.a\"\nnom=\"a\"", id, Path::new("x"), None).unwrap())) };
+        let racine = std::env::temp_dir().join(format!("wp-revenir-{}", std::process::id()));
+        std::fs::create_dir_all(racine.join("a")).unwrap();
+        std::fs::write(racine.join("a").join("theme.toml"), "format=1\nid=\"moi.a\"\nnom=\"a\"").unwrap();
+        let mut l = vec![t("a")];
+        ajouter(&mut l, &racine);
+        assert_eq!(l.len(), 1);
+        l[0].retirer();
+        ajouter(&mut l, &racine);
+        assert_eq!((l.len(), l[0].retire(), l[1].retire()), (2, true, false));
+        std::fs::remove_dir_all(&racine).unwrap();
+    }
+
+    #[test]
+    fn cadrans_et_style_facultatifs() {
+        let lu = |t: &str, base| lire(&format!("format=1\nid=\"moi.a\"\nnom=\"a\"\n{t}"), "a", Path::new("x"), base).map(|t| (t.cadrans_dessines, t.neutre, t.style));
+        assert_eq!(lu("", None), Ok((false, true, 5)));
+        assert_eq!(lu("style=5\ncadrans_dessines=true", None), Ok((true, false, 5)));
+        assert_eq!(lu("", Some(2)), Ok((false, false, 2)));
+        assert!(lu("cadrans_dessines=1", None).is_err());
     }
 
     #[test]

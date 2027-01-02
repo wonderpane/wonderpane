@@ -15,10 +15,14 @@ fn melanger(d: &mut u32, couleur: u32, a: f32) {
     if a <= 0.0 {
         return;
     }
+    if a >= 1.0 {
+        *d = couleur | 0xff00_0000;
+        return;
+    }
     let mut r = 0u32;
     for (k, c) in [(0, couleur & 0xff), (8, (couleur >> 8) & 0xff), (16, (couleur >> 16) & 0xff), (24, 255)] {
         let v = c as f32 * a + ((*d >> k) & 0xff) as f32 * (1.0 - a);
-        r |= (v.round().min(255.0) as u32) << k;
+        r |= ((v + 0.5).min(255.0) as u32) << k;
     }
     *d = r;
 }
@@ -40,6 +44,45 @@ impl Toile<'_> {
 
     /// Segment à bouts ronds (un disque si les deux points sont confondus).
     fn trait_(&mut self, a: (f32, f32), b: (f32, f32), rayon: f32, couleur: u32, alpha: f32) {
+        #[cfg(test)]
+        if tests::ANCIEN.get() {
+            return self.trait_ancien(a, b, rayon, couleur, alpha);
+        }
+        let (a, b) = (self.point(a.0, a.1), self.point(b.0, b.1));
+        let r = rayon * self.s;
+        let hauteur = self.dst.len() as i32 / self.largeur;
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let l2 = (dx * dx + dy * dy).max(1e-6);
+        // Au carré : rien au-delà de `dehors`, tout en deçà de `dedans` ; la racine ne sert qu'au bord.
+        let (dehors, dedans) = ((r + 0.5) * (r + 0.5), (r - 0.5).max(0.0) * (r - 0.5).max(0.0));
+        let (gauche, droite) = (a.0.min(b.0) - r - 1.0, a.0.max(b.0) + r + 2.0);
+        // Demi-largeur de la bande du trait sur une ligne : un trait en biais ne remplit qu'un peu de son cadre.
+        let bande = (r + 1.0) * l2.sqrt() / dy.abs() + 1.0;
+        for py in ((a.1.min(b.1) - r - 1.0) as i32).max(0)..((a.1.max(b.1) + r + 2.0) as i32).min(hauteur) {
+            let y = py as f32 + 0.5;
+            let (mut g, mut d) = (gauche, droite);
+            if dy.abs() > 0.1 {
+                let milieu = a.0 + (y - a.1) * dx / dy;
+                (g, d) = (g.max(milieu - bande), d.min(milieu + bande));
+            }
+            let (g, d) = ((g as i32).max(0), (d as i32).min(self.largeur));
+            for px in g..d {
+                let x = px as f32 + 0.5;
+                let u = (((x - a.0) * dx + (y - a.1) * dy) / l2).clamp(0.0, 1.0);
+                let (ex, ey) = (x - a.0 - u * dx, y - a.1 - u * dy);
+                let c = ex * ex + ey * ey;
+                if c >= dehors {
+                    continue;
+                }
+                let part = if c <= dedans { 1.0 } else { (r + 0.5 - c.sqrt()).clamp(0.0, 1.0) };
+                melanger(&mut self.dst[(py * self.largeur + px) as usize], couleur, part * alpha);
+            }
+        }
+    }
+
+    /// Le tracé d'origine, pour comparer l'image et la durée.
+    #[cfg(test)]
+    fn trait_ancien(&mut self, a: (f32, f32), b: (f32, f32), rayon: f32, couleur: u32, alpha: f32) {
         let (a, b) = (self.point(a.0, a.1), self.point(b.0, b.1));
         let r = rayon * self.s;
         let hauteur = self.dst.len() as i32 / self.largeur;
@@ -118,5 +161,37 @@ pub fn dessiner(dst: &mut [u32], largeur: i32, ax: i32, ay: i32, s: f32, m: &Mom
     }
     if m.sommeil {
         toile.reves(m.t);
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    thread_local! {
+        /// Le tracé d'origine à la place du nouveau.
+        pub static ANCIEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn effets_comme_avant() {
+        for taille in [70, 100, 130, 170] {
+            let s = 0.62 * taille as f32 / 100.0;
+            let (l, h) = ((250.0 * s) as i32, (160.0 * s) as i32);
+            for i in 0..120 {
+                let m = Moment { sens: if i % 2 == 0 { 1 } else { -1 }, vol: i % 3 != 0, pousse: i % 5 != 0, sommeil: i % 3 == 0, t: i as f32 * 0.173 };
+                let image = |ancien: bool| {
+                    ANCIEN.set(ancien);
+                    let mut d = vec![0x8040_2010u32; (l * h) as usize];
+                    dessiner(&mut d, l, l / 2, h - 5, s, &m);
+                    ANCIEN.set(false);
+                    d
+                };
+                // Un niveau sur 255 d'écart au plus : l'arrondi.
+                for (a, b) in image(true).iter().zip(image(false)) {
+                    assert!(a.to_le_bytes().iter().zip(b.to_le_bytes()).all(|(a, b)| a.abs_diff(b) <= 1), "{taille} {i} : {a:08x} {b:08x}");
+                }
+            }
+        }
     }
 }

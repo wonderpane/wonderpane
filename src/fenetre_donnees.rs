@@ -77,15 +77,15 @@ pub(super) unsafe fn construire(m: &Mise, c: &Config, avance: bool, x: i32, mut 
     let e = m.etiquette(etat_agenda(&ici.agenda), x, y, l);
     lire(|x| x.valeurs.push((Champ::Donnees(AGENDA), e.0 as isize)));
     y += 34;
-    if !avance {
-        return y;
-    }
-
+    // La case seule en réglages simples : elle se trouve ainsi ; le détail reste avancé.
     let o = perso::obsidian();
     m.intertitre("Obsidian", x, y, l);
     y += 26;
     m.case(Champ::Donnees(OBSIDIAN), tr("I use Obsidian (shows the Brain and Workshop pages)", "J'utilise Obsidian (montre les pages Cerveau et Atelier)"), o.actif, x, y, l);
     y += 32;
+    if !avance {
+        return y;
+    }
     if o.actif {
         m.bouton(Champ::Donnees(COFFRE), tr("Choose the vault…", "Choisir le coffre…"), x, y, 170);
         let ou = if o.coffre.is_empty() { tr("no vault: a sample graph is shown", "aucun coffre : un graphe d'exemple est montré") } else { &o.coffre };
@@ -141,7 +141,7 @@ unsafe fn chercher(f: HWND) {
         *r = (q.clone(), Vec::new(), tr("Searching…", "Recherche…").into());
     }
     let fenetre = f.0 as isize;
-    std::thread::spawn(move || {
+    crate::commun::fil("ville", move || {
         let trouves = lieu::chercher(&q);
         let etat = match &trouves {
             None => tr("No answer. Check your connection and try again.", "Pas de réponse. Vérifiez la connexion et réessayez."),
@@ -242,6 +242,12 @@ pub(super) unsafe fn choisir_dossier(f: HWND, depart: &str) -> Option<String> {
     s
 }
 
+/// L'option « J'utilise Obsidian » : le coffre et les dossiers choisis restent.
+pub(super) fn activer_obsidian(actif: bool) {
+    perso::regler_obsidian(perso::Obsidian { actif, ..perso::obsidian() });
+    crate::changer_coffre();
+}
+
 /// Rend vrai s'il faut reconstruire la fenêtre.
 pub(super) unsafe fn action(f: HWND, id: u8, valeur: usize) -> bool {
     match id {
@@ -259,8 +265,7 @@ pub(super) unsafe fn action(f: HWND, id: u8, valeur: usize) -> bool {
             retenir(Lieu { agenda: lieu::actuel().agenda, ..Default::default() });
         }
         OBSIDIAN => {
-            perso::regler_obsidian(perso::Obsidian { actif: valeur != 0, ..perso::obsidian() });
-            crate::changer_coffre();
+            activer_obsidian(valeur != 0);
             // Relire les réglages écarte les pages qui ne sont plus proposées.
             crate::appliquer(crate::config::lire(&crate::config::ecrire(&crate::config())));
         }

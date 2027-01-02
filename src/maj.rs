@@ -311,7 +311,7 @@ pub fn mettre_a_jour() {
     };
     RECUS.store(0, Ordering::Relaxed);
     (e.travail, e.message) = (Some(Travail::Telechargement), String::new());
-    std::thread::spawn(move || {
+    crate::commun::fil("maj", move || {
         let r = obtenir(&s, &o);
         let mut e = acces();
         match r {
@@ -336,7 +336,7 @@ fn rechercher(essais: bool, a_la_main: bool) {
         (e.a_la_main, e.m.plus_tard) = (true, 0);
     }
     e.enregistrer();
-    std::thread::spawn(move || {
+    crate::commun::fil("maj", move || {
         let r = chercher(&s, essais, VERSION);
         let mut e = acces();
         e.travail = None;

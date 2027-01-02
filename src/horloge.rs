@@ -101,6 +101,7 @@ fn relevee() -> Option<String> {
 }
 
 /// Ce que la page montre, lu une fois par image.
+#[derive(Clone, PartialEq)]
 struct Contenu {
     lieu: String,
     meteo: Option<crate::meteo::Jour>,
@@ -115,6 +116,9 @@ impl Contenu {
     }
 }
 
+/// Contenu, anglais, noms masqués, °F, place de la barre des tâches, nuages.
+type Montre = (Contenu, bool, bool, bool, [f32; 4], crate::effets::Fond);
+
 pub struct Cible {
     rt: ID2D1RenderTarget,
     fond: Option<ID2D1Bitmap>,
@@ -123,6 +127,7 @@ pub struct Cible {
     solide: ID2D1SolidColorBrush,
     /// Lever et coucher, recalculés à la minute : (minute, version du lieu, texte).
     soleil: (u64, u32, Option<(String, String)>),
+    garde: commun::Garde<Montre>,
 }
 
 impl Cible {
@@ -133,7 +138,7 @@ impl Cible {
         let cales = if propre.is_none() { commun::courant().ciel } else { None };
         let fond = propre.or_else(|| commun::image_theme(&rt, "ciel"));
         let cales = cales.filter(|_| fond.is_some());
-        Ok(Cible { rt, fond, cales, solide, soleil: (u64::MAX, 0, None) })
+        Ok(Cible { rt, fond, cales, solide, soleil: (u64::MAX, 0, None), garde: commun::Garde::VIDE })
     }
 
     unsafe fn ligne(&self, s: &str, fam: usize, gras: i32, taille: f32, x: f32, y: f32, larg: f32, c: u32) {
@@ -276,6 +281,42 @@ impl Cible {
         }
     }
 
+    /// La page sans effets, luminosité ni fondu.
+    unsafe fn page(&self, c: &Contenu) {
+        let s = self.rt.GetSize();
+        self.rt.SetTransform(&Matrix3x2::identity());
+        self.rt.Clear(Some(&col(0x05070d, 1.0) as *const D2D1_COLOR_F));
+        if let Some(f) = &self.fond {
+            commun::decor_cadre(&self.rt, f);
+        }
+        crate::effets::fond(&self.rt, &self.solide, s.width, s.height, 2.0);
+        match self.cales {
+            Some((voute, panneau)) => {
+                let (k, dx, dy) = commun::cadrage(s.width, s.height);
+                self.rt.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: dx, M32: dy });
+                self.sur_planche(c, voute, panneau);
+            }
+            None => self.au_centre(c, s.width, s.height),
+        }
+    }
+
+    /// La page en image, refaite si ce qu'elle montre a changé ou à son rythme ordinaire.
+    unsafe fn composer(&mut self, montre: &Montre) -> Option<ID2D1Bitmap> {
+        if let Some(i) = self.garde.image(montre) {
+            return Some(i);
+        }
+        let c = self.garde.cible(&self.rt)?;
+        let ecran = std::mem::replace(&mut self.rt, (*c).clone());
+        self.rt.BeginDraw();
+        self.page(&montre.0);
+        let fini = self.rt.EndDraw(None, None);
+        self.rt = ecran;
+        fini.ok()?;
+        let image = c.GetBitmap().ok();
+        self.garde.garder(c, montre.clone());
+        image
+    }
+
     /// Renvoie vrai si la cible est perdue et doit être recréée.
     pub unsafe fn dessiner(&mut self, luminosite: f32) -> bool {
         let lieu = crate::lieu::actuel();
@@ -287,24 +328,27 @@ impl Cible {
             meteo: lieu.connu().then(crate::meteo::du_jour).flatten(),
             soleil: self.soleil.2.clone(),
             rv: if lieu.agenda.is_empty() { Vec::new() } else { agenda::prochains() },
-            t: crate::heure_locale(),
+            // La page ne montre pas les secondes.
+            t: crate::SysTime { second: 0, milliseconds: 0, ..crate::heure_locale() },
             lieu: lieu.lieu,
         };
 
         let s = self.rt.GetSize();
+        let masque = commun::MASQUE.load(std::sync::atomic::Ordering::Relaxed);
+        let montre = (c, crate::langue::anglais(), masque, crate::unites::fahrenheit(), commun::marges(), crate::effets::cle());
+        let image = if crate::effets::animes() {
+            self.composer(&montre)
+        } else {
+            self.garde = commun::Garde::VIDE;
+            None
+        };
         self.rt.BeginDraw();
-        self.rt.SetTransform(&Matrix3x2::identity());
-        self.rt.Clear(Some(&col(0x05070d, 1.0) as *const D2D1_COLOR_F));
-        if let Some(f) = &self.fond {
-            commun::decor_cadre(&self.rt, f);
-        }
-        match self.cales {
-            Some((voute, panneau)) => {
-                let (k, dx, dy) = commun::cadrage(s.width, s.height);
-                self.rt.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: dx, M32: dy });
-                self.sur_planche(&c, voute, panneau);
+        match &image {
+            Some(i) => {
+                self.rt.SetTransform(&Matrix3x2::identity());
+                self.rt.DrawBitmap(i, None, 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
             }
-            None => self.au_centre(&c, s.width, s.height),
+            None => self.page(&montre.0),
         }
         self.rt.SetTransform(&Matrix3x2::identity());
         crate::effets::dessiner(&self.rt, &self.solide, s.width, s.height);

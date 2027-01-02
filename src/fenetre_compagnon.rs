@@ -10,6 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::{h, lire, Champ, Mise};
 use crate::accueil::nom_page;
+use crate::compagnons;
 use crate::config::{Config, MAX_ECRANS};
 use crate::ia::{self, Reglage};
 use crate::langue::tr;
@@ -39,6 +40,10 @@ const PC: u8 = 14;
 const ENREGISTRER: u8 = 15;
 const VOIR: u8 = 16;
 const VUE_AGENT: u8 = 17;
+const CHOIX: u8 = 18;
+const IMPORTER: u8 = 19;
+const RETIRER: u8 = 20;
+const EXPORTER: u8 = 21;
 
 /// Montrer « Ouvrir mon IA » à la prochaine construction.
 pub(super) fn voir_agent() {
@@ -78,6 +83,7 @@ pub(super) unsafe fn construire(m: &Mise, c: &Config, x: i32, mut y: i32, l: i32
             m.liste(Champ::ChatEcran, &noms, sel, x + 300, y + 2, (l - 300).min(280));
         }
         y += 30;
+        y = importes(m, x, y, l);
     }
     let animal = ANIMAL.load(Ordering::Relaxed);
     let ouvre = agent_visible();
@@ -157,6 +163,32 @@ pub(super) unsafe fn construire(m: &Mise, c: &Config, x: i32, mut y: i32, l: i32
     (y + 46, false)
 }
 
+/// Les compagnons importés : lequel se montre, en ajouter un, le retirer, et partager le sien.
+unsafe fn importes(m: &Mise, x: i32, mut y: i32, l: i32) -> i32 {
+    let (liste, choisi, abime) = compagnons::etat();
+    let libelles: Vec<String> = liste
+        .iter()
+        .enumerate()
+        .map(|(i, c)| if abime && choisi == Some(i) { format!("{} ({})", c.1.nom(), tr("damaged", "abîmé")) } else { c.1.nom().into() })
+        .collect();
+    let mut noms = vec![tr("Original (the cat, or your pet)", "D'origine (le chat, ou votre animal)")];
+    noms.extend(libelles.iter().map(String::as_str));
+    let sel = choisi.map_or(0, |i| i + 1);
+    m.etiquette(tr("Companion", "Compagnon"), x, y + 2, 100);
+    m.liste(Champ::Compagnon(CHOIX), &noms, sel, x + 110, y + 2, 240);
+    m.bouton(Champ::Compagnon(IMPORTER), tr("Import…", "Importer…"), x + 362, y - 3, 120);
+    if sel > 0 {
+        m.bouton(Champ::Compagnon(RETIRER), tr("Remove", "Retirer"), x + 488, y - 3, 90);
+    }
+    y += 32;
+    y = m.paragraphe(tr("Import a companion someone gave you (.zip file): pictures only, never a program.", "Importez un compagnon qu'on vous a donné (fichier .zip) : des images seulement, jamais un programme."), x, y, l);
+    if !compagnons::animaux().is_empty() {
+        m.bouton(Champ::Compagnon(EXPORTER), tr("Export my pet", "Exporter mon animal"), x, y, 220);
+        y += 34;
+    }
+    y + 8
+}
+
 /// Texte d'un champ de saisie de la rubrique.
 unsafe fn saisie(id: u8) -> String {
     let Some(c) = lire(|e| e.champs.iter().find(|x| x.0 == Champ::Compagnon(id)).map(|x| x.1)) else { return String::new() };
@@ -202,6 +234,13 @@ pub(super) unsafe fn action(f: HWND, id: u8, valeur: usize) -> bool {
             AGENT.store(id == VUE_AGENT, Ordering::Relaxed);
             reconstruire = true;
         }
+        CHOIX => {
+            crate::partage::signaler(compagnons::montrer(valeur));
+            reconstruire = true;
+        }
+        IMPORTER => reconstruire = crate::partage::importer_compagnon(f),
+        RETIRER => reconstruire = crate::partage::retirer_compagnon(f),
+        EXPORTER => crate::partage::exporter_compagnon(f),
         DOSSIER => {
             if let Some(d) = crate::message::dossier() {
                 ouvrir(&d);

@@ -14,6 +14,7 @@ use windows_numerics::Matrix3x2;
 
 use crate::astro::{self, Lieu, Passage, Position};
 use crate::commun::{self, col, ellipse, pt, rect, rond, texte, Aligne, SANS, SERIF};
+use crate::effets::ETALE;
 use crate::etoiles::{CONSTELLATIONS, ETOILES};
 use crate::langue::{anglais, tr};
 use crate::meteo;
@@ -29,9 +30,11 @@ const OR: u32 = 0xecd7a4;
 const LAITON: u32 = 0xb8965c;
 
 /// Centre et rayon de la voûte sur la planche.
-const CX: f32 = 1000.0;
-const CY: f32 = 718.0;
-const R: f32 = 610.0;
+pub const CX: f32 = 1000.0;
+pub const CY: f32 = 718.0;
+pub const R: f32 = 610.0;
+/// Le panneau d'un thème sans `[zones]` : gauche, haut, droite, bas sur la planche.
+pub const PANNEAU: [f32; 4] = [1780.0, 70.0, 2460.0, 1245.0];
 
 /// Aucun texte n'est dessiné plus petit sur la planche : ce qui ne tient pas est retiré.
 const MINI: f32 = 24.0;
@@ -148,7 +151,7 @@ pub fn activer(oui: bool) {
     if let Some(f) = FIL.get() {
         f.unpark();
     } else if oui {
-        let _ = FIL.set(std::thread::spawn(boucle).thread().clone());
+        let _ = FIL.set(crate::commun::fil("station", boucle).thread().clone());
     }
 }
 
@@ -359,11 +362,15 @@ fn calculer(t: f64, l: Lieu) -> Vue {
 
 // ---------------------------------------------------------------- dessin
 
+/// Options, nuages, météo lue, minute, version du lieu, anglais, place de la barre des tâches, nuages du fond.
+type Montre = (u8, f32, bool, u64, u32, bool, [f32; 4], crate::effets::Fond);
+
 pub struct Cible {
     rt: ID2D1RenderTarget,
     fond: Option<ID2D1Bitmap>,
     solide: ID2D1SolidColorBrush,
     vue: Option<Vue>,
+    garde: commun::Garde<Montre>,
 }
 
 impl Cible {
@@ -383,7 +390,7 @@ impl Cible {
         };
         let rt = commun::cible_rendu_avec(factory, &rtp, &hp)?;
         rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        Ok(Cible { fond: commun::image_theme(&rt, "ciel"), solide: rt.CreateSolidColorBrush(&col(0xffffff, 1.0), None)?, rt, vue: None })
+        Ok(Cible { fond: commun::image_theme(&rt, "ciel"), solide: rt.CreateSolidColorBrush(&col(0xffffff, 1.0), None)?, rt, vue: None, garde: commun::Garde::VIDE })
     }
 
     unsafe fn couleur(&self, c: u32, a: f32) -> &ID2D1SolidColorBrush {
@@ -589,15 +596,17 @@ impl Cible {
         if nuages > 0.05 {
             self.disque(CX, CY, R, 0x6d7a8c, 0.12 * nuages);
             let t = (maintenant() % 100_000.0) as f32;
+            let Some(flou) = crate::effets::flou(&self.rt, &self.solide, 0xb6c0d0) else { return };
             for i in 0..14u32 {
                 let g = |s: u32| ((i.wrapping_mul(2654435761).wrapping_add(s * 40503) >> 7) % 1000) as f32 / 1000.0;
                 let a = g(1) * 2.0 * PI + t * 0.0015;
                 let l = 70.0 + 110.0 * g(2);
-                let d = g(3).sqrt() * (R - l);
+                // Bords fondus compris, un nuage reste dans le cercle.
+                let d = g(3).sqrt() * (R - l * (0.45 + 0.55 * ETALE));
                 let (x, y) = (CX + d * a.cos(), CY + d * a.sin());
                 for k in 0..3 {
-                    let e = ellipse(x + (k as f32 - 1.0) * l * 0.45, y + if k == 1 { -l * 0.1 } else { 0.0 }, l * 0.55, l * 0.24);
-                    self.rt.FillEllipse(&e, self.couleur(0xb6c0d0, 0.045 * nuages));
+                    let centre = (x + (k as f32 - 1.0) * l * 0.45, y + if k == 1 { -l * 0.1 } else { 0.0 });
+                    crate::effets::tache(&self.rt, &flou, centre, (l * 0.55 * ETALE, l * 0.24 * ETALE), 0.058 * nuages);
                 }
             }
         }
@@ -762,6 +771,57 @@ impl Cible {
         self.t(tr("to see the sky", "pour voir le ciel"), SANS, 400, 34.0, cx, milieu + 30.0, l, CREME, Aligne::Centre);
     }
 
+    /// La page sans effets, luminosité ni fondu.
+    unsafe fn page(&self, options: u8, nuages: f32) {
+        let s = self.rt.GetSize();
+        self.rt.SetTransform(&Matrix3x2::identity());
+        self.rt.Clear(Some(&col(0x0b1020, 1.0)));
+        if let Some(f) = &self.fond {
+            commun::decor_cadre(&self.rt, f);
+        }
+        crate::effets::fond(&self.rt, &self.solide, s.width, s.height, 2.0);
+        let (k, dx, dy) = commun::cadrage(s.width, s.height);
+        let base = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: dx, M32: dy };
+        self.rt.SetTransform(&base);
+        let cales = self.fond.as_ref().and_then(|_| commun::courant().ciel);
+        match &self.vue {
+            Some(v) => {
+                let mut echelle = 1.0;
+                if let Some(((x, y, r), _)) = cales {
+                    let m = commun::caler([CX - R, CY - R, CX + R, CY + R], commun::autour(x, y, r), false);
+                    echelle = m.M11;
+                    self.rt.SetTransform(&(m * base));
+                }
+                crate::controle::cadre_rond(&self.rt, CX, CY, R);
+                self.voute(v, options, nuages, echelle);
+                self.rt.SetTransform(&base);
+                let cadre = cales.map_or(PANNEAU, |(_, c)| [c[0] * 2576.0, c[1] * 1449.0, c[2] * 2576.0, c[3] * 1449.0]);
+                if cales.is_some() {
+                    crate::controle::cadre(&self.rt, cadre);
+                }
+                self.panneau(v, options, nuages, cadre);
+            }
+            None => self.sans_ville(base),
+        }
+    }
+
+    /// La page en image, refaite si ce qu'elle montre a changé ou à son rythme ordinaire.
+    unsafe fn composer(&mut self, montre: &Montre) -> Option<ID2D1Bitmap> {
+        if let Some(i) = self.garde.image(montre) {
+            return Some(i);
+        }
+        let c = self.garde.cible(&self.rt)?;
+        let ecran = std::mem::replace(&mut self.rt, (*c).clone());
+        self.rt.BeginDraw();
+        self.page(montre.0, montre.1);
+        let fini = self.rt.EndDraw(None, None);
+        self.rt = ecran;
+        fini.ok()?;
+        let image = c.GetBitmap().ok();
+        self.garde.garder(c, *montre);
+        image
+    }
+
     /// Une image. Retourne vrai si la surface est à recréer.
     pub unsafe fn dessiner(&mut self, options: u8, luminosite: f32) -> bool {
         let t = maintenant();
@@ -779,34 +839,20 @@ impl Cible {
         let nuages = if nuages > 0.0 { nuages } else { meteo::actuel().map(|t| t.nuages).unwrap_or(0.0) };
 
         let s = self.rt.GetSize();
+        let montre = (options, nuages, meteo::actuel().is_some(), (t / 60.0) as u64, crate::lieu::version(), anglais(), commun::marges(), crate::effets::cle());
+        let image = if crate::effets::animes() {
+            self.composer(&montre)
+        } else {
+            self.garde = commun::Garde::VIDE;
+            None
+        };
         self.rt.BeginDraw();
-        self.rt.SetTransform(&Matrix3x2::identity());
-        self.rt.Clear(Some(&col(0x0b1020, 1.0)));
-        if let Some(f) = &self.fond {
-            commun::decor_cadre(&self.rt, f);
-        }
-        let (k, dx, dy) = commun::cadrage(s.width, s.height);
-        let base = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: dx, M32: dy };
-        self.rt.SetTransform(&base);
-        let cales = self.fond.as_ref().and_then(|_| commun::courant().ciel);
-        match &self.vue {
-            Some(v) => {
-                let mut echelle = 1.0;
-                if let Some(((x, y, r), _)) = cales {
-                    let m = commun::caler([CX - R, CY - R, CX + R, CY + R], commun::autour(x, y, r), false);
-                    echelle = m.M11;
-                    self.rt.SetTransform(&(m * base));
-                }
-                crate::controle::cadre_rond(&self.rt, CX, CY, R);
-                self.voute(v, options, nuages, echelle);
-                self.rt.SetTransform(&base);
-                let cadre = cales.map_or([1780.0, 70.0, 2460.0, 1245.0], |(_, c)| [c[0] * 2576.0, c[1] * 1449.0, c[2] * 2576.0, c[3] * 1449.0]);
-                if cales.is_some() {
-                    crate::controle::cadre(&self.rt, cadre);
-                }
-                self.panneau(v, options, nuages, cadre);
+        match &image {
+            Some(i) => {
+                self.rt.SetTransform(&Matrix3x2::identity());
+                self.rt.DrawBitmap(i, None, 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
             }
-            None => self.sans_ville(base),
+            None => self.page(options, nuages),
         }
         self.rt.SetTransform(&Matrix3x2::identity());
         crate::effets::dessiner(&self.rt, &self.solide, s.width, s.height);

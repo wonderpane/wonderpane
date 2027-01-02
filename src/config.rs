@@ -78,6 +78,8 @@ impl Ecran {
 #[derive(Clone, Copy, PartialEq)]
 pub struct Config {
     pub ecrans: [Ecran; MAX_ECRANS],
+    /// Ce que montre la page Performances.
+    pub perfs: crate::perfs::Choix,
     pub luminosite: usize,
     pub fluidite_max: usize,
     pub pause_auto: bool,
@@ -126,6 +128,7 @@ pub struct Config {
 impl Config {
     pub const DEFAULT: Config = Config {
         ecrans: [Ecran::DEFAULT; MAX_ECRANS],
+        perfs: crate::perfs::Choix::DEFAUT,
         luminosite: 0,
         fluidite_max: 3,
         pause_auto: true,
@@ -342,6 +345,7 @@ pub fn lire(txt: &str) -> Config {
         return c;
     }
     let mut scenes_lues = false;
+    let mut theme_perdu = false;
     for &(k, v) in &paires {
         let n: u64 = v.parse().unwrap_or(0);
         if let Some((i, cle)) = k.strip_prefix("scene").and_then(|r| r.split_once('.')) {
@@ -395,7 +399,11 @@ pub fn lire(txt: &str) -> Config {
             "devant" => c.devant = n != 0,
             "theme" => c.theme = crate::themes::valide((n as usize).min(5)),
             // Après `theme` : un thème déposé ou importé se retrouve par son dossier.
-            "theme_dossier" => c.theme = crate::themes::rang(v).unwrap_or(c.theme),
+            "theme_dossier" => match crate::themes::rang(v) {
+                Some(t) => c.theme = t,
+                // Écarté pour une erreur dans son theme.toml : il reviendra une fois réparé, ses réglages aussi.
+                None => theme_perdu = !crate::themes::ignores().iter().any(|i| i.0 == v),
+            },
             "theme_hasard" => c.theme_hasard = n != 0,
             "masque" => c.masque = n != 0,
             "effets" => c.effets = n != 0,
@@ -429,8 +437,13 @@ pub fn lire(txt: &str) -> Config {
                     *d = s.trim().parse().unwrap_or(0);
                 }
             }
-            _ => {}
+            _ => c.perfs.lire(k, v),
         }
+    }
+    // Dossier supprimé ou renommé : le thème de repli vient avec son style du Cerveau.
+    if theme_perdu {
+        let repli = c.theme;
+        choisir_theme(&mut c, repli);
     }
     // Des réglages d'avant les scènes : on les crée à partir de l'affichage en cours.
     if !scenes_lues {
@@ -475,6 +488,7 @@ pub fn ecrire(c: &Config) -> String {
     s.push_str(&format!("temperature={}\nautre_fond_vu={}\nversions_essai={}\n", c.temperature, b(c.autre_fond_vu), b(c.versions_essai)));
     s.push_str(&format!("theme_dossier={}\n", crate::themes::theme(c.theme).id));
     s.push_str(&format!("avance={}\n", b(c.avance)));
+    s.push_str(&c.perfs.ecrire());
     fn liste<T: ToString>(v: &[T]) -> String {
         v.iter().map(T::to_string).collect::<Vec<_>>().join(",")
     }
@@ -523,12 +537,8 @@ pub fn ecrire(c: &Config) -> String {
 pub fn choisir_theme(c: &mut Config, theme: usize) {
     c.theme = crate::themes::valide(theme);
     let t = crate::themes::theme(c.theme);
-    let decor = t.image("cerveau").is_some();
     for e in c.ecrans.iter_mut() {
-        crate::cerveau::apply_style_preset(&mut e.cerveau, t.style);
-        if decor {
-            e.cerveau.elems &= !(1 << 3 | 1 << 4 | 1 << 5 | 1 << 7);
-        }
+        crate::cerveau::suivre_theme(&mut e.cerveau, t);
     }
 }
 
@@ -657,6 +667,15 @@ mod tests {
         assert_eq!(c.ecrans[2].cerveau.elems, 1005);
         assert!(c.ecrans[2].cerveau.panorama);
         assert!(lire(&ecrire(&c)) == c);
+    }
+
+    #[test]
+    fn un_theme_supprime_retombe_sur_un_theme_fourni() {
+        let c = lire("version=2\ntheme=7\ntheme_dossier=supprime\necran1.style=0\necran1.elements=1\n");
+        let mut attendu = Config::DEFAULT;
+        choisir_theme(&mut attendu, 5);
+        assert_eq!((c.theme, c.ecrans[0].cerveau.style), (5, 5));
+        assert!(c.ecrans[0].cerveau == attendu.ecrans[0].cerveau);
     }
 
     #[test]

@@ -338,7 +338,7 @@ pub fn activer(oui: bool) {
     if let Some(f) = FIL.get() {
         f.unpark();
     } else if oui {
-        let h = std::thread::spawn(|| {
+        let h = crate::commun::fil("agenda", || {
             let Ok(mut http) = crate::http::Http::new() else { return };
             http.max = TAILLE_MAX;
             let mut prochaine = Instant::now();

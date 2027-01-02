@@ -126,7 +126,7 @@ pub fn oublier_photo() {
 }
 
 /// Renomme en « .ancien » (puis « .ancien2 »…) : rien n'est effacé, pas même une ancienne mise de côté.
-fn mettre_de_cote(p: &Path) -> bool {
+pub(crate) fn mettre_de_cote(p: &Path) -> bool {
     let libre = (1..100)
         .map(|i| {
             let mut n = p.as_os_str().to_owned();
@@ -761,7 +761,7 @@ pub fn lancer_decoupe(choix: Option<usize>) {
         return;
     }
     dire(tr("Cutting out…", "Découpe en cours…"));
-    std::thread::spawn(move || {
+    crate::commun::fil("animal", move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -794,7 +794,12 @@ pub fn installer(choix: Option<usize>) {
         Some(())
     };
     if faire().is_some() {
+        // L'animal qu'on vient d'installer se montre, à la place d'un compagnon importé.
+        let retour = crate::compagnons::choisir(None);
         crate::chat::recharger();
+        if let Err(e) = retour {
+            return dire(e);
+        }
         dire(match choix {
             Some(_) => tr("Installed: your pet replaces this theme's cat (with “Theme outfit” ticked).", "Installé : votre animal remplace le chat de ce thème (avec « Tenue du thème » cochée)."),
             None => tr("Installed: your pet replaces the cat in every theme.", "Installé : votre animal remplace le chat dans tous les thèmes."),
@@ -811,7 +816,11 @@ fn copier_en_base(source: &Path, base: &Path) -> bool {
 /// L'animal fait pour un thème devient aussi l'animal de base (avec ce costume).
 pub fn utiliser_partout(theme: usize) {
     if atlas_perso(THEMES[theme].0).zip(atlas_perso(BASE)).is_some_and(|(s, b)| copier_en_base(&s, &b)) {
+        let retour = crate::compagnons::choisir(None);
         crate::chat::recharger();
+        if let Err(e) = retour {
+            return dire(e);
+        }
         dire(tr("Done: this pet now shows in every theme.", "Fait : cet animal apparaît maintenant dans tous les thèmes."));
     } else {
         dire(tr("This pet could not be copied.", "Cet animal n'a pas pu être copié."));
@@ -828,6 +837,9 @@ pub fn deja_partout(theme: usize) -> bool {
 pub fn retirer(choix: Option<usize>) {
     if atlas_perso(cle(choix)).is_some_and(|p| mettre_de_cote(&p)) {
         crate::chat::recharger();
+        if crate::compagnons::actif() {
+            return dire(tr("Removed. An imported companion is shown instead of your pet.", "Retiré. Un compagnon importé est affiché à la place de votre animal."));
+        }
         dire(match choix {
             Some(_) if animal_installe(BASE).is_some() => tr("Removed: your base pet is back for this theme.", "Retiré : votre animal de base revient pour ce thème."),
             _ => tr("Removed: the supplied cat is back.", "Retiré : le chat livré revient."),

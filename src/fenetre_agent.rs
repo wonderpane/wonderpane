@@ -37,7 +37,7 @@ static LISTE: Mutex<Liste> = Mutex::new(Liste::Vide);
 /// Dans un fil à part ; la fenêtre se reconstruit à la fin.
 fn chercher(f: HWND) {
     let f = f.0 as isize;
-    std::thread::spawn(move || {
+    crate::commun::fil("agent", move || {
         let v = unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             agent::applications()

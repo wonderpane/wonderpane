@@ -28,8 +28,12 @@ use crate::config::{ACTIONS, SUIVI};
 use crate::config::{Config, Ecran, ATELIER, AUCUNE, CERVEAU, CIEL, HORLOGE, MUSIQUE, PERFS};
 use crate::langue::{anglais, tr};
 
+const EM_SETLIMITTEXT: u32 = 0xC5;
+
 #[path = "fenetre_compagnon.rs"]
 mod compagnon;
+#[path = "fenetre_createur.rs"]
+mod createur;
 #[path = "fenetre_donnees.rs"]
 mod donnees;
 
@@ -56,6 +60,7 @@ enum Champ {
     Avance,
     VoirAvance,
     Ambiance(usize),
+    TroisEcrans,
     Devant,
     EcranChoisi,
     Page(u8),
@@ -68,6 +73,8 @@ enum Champ {
     Style,
     Theme(usize),
     ThemeImporter,
+    /// La vue « Créer un thème » et l'export : voir fenetre_createur.rs.
+    Createur(u8),
     Partager,
     CielOption(u8),
     MusiqueOption(u8),
@@ -122,6 +129,12 @@ enum Champ {
     PerfPeriode,
     PerfProgrammes,
     PerfSombre,
+    PerfReseau,
+    PerfMemoires,
+    /// Case et nom court d'un disque, par son rang de lettre (0 : A).
+    PerfDisque(u8),
+    PerfNom(u8),
+    PerfCadran(u8),
     Annuler,
     Reinitialiser,
     Demarrage,
@@ -466,7 +479,7 @@ static MINIS: Mutex<Option<HashMap<Mini, Option<Vec<u8>>>>> = Mutex::new(None);
 /// L'image d'une page dans un thème.
 fn decor(theme: usize, page: u8) -> Option<PathBuf> {
     let t = crate::themes::theme(theme);
-    let nom = ["", "cerveau", "suivi", "perfs", "actions", "ciel", "musique", "atelier", "horloge"][usize::from(page)];
+    let nom = crate::themes::CLES[usize::from(page)];
     if page == AUCUNE { None } else { t.image(nom).or_else(|| t.image("ciel")) }
 }
 
@@ -492,7 +505,7 @@ fn preparer(f: HWND, chemins: Vec<PathBuf>, k: f32) {
         return;
     }
     let fenetre = f.0 as isize;
-    std::thread::spawn(move || unsafe {
+    crate::commun::fil("vignettes", move || unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         for cle in manque {
             let px = crate::accueil::reduire(&cle.0, w, h).unwrap_or_default();
@@ -531,9 +544,19 @@ fn contenu(ch: Champ) -> Option<(String, String, Option<PathBuf>, bool)> {
     }
 }
 
+/// DrawTextW, sauf pour un texte vide : il lit quand même la mémoire et plante (thème sans phrase ni auteur).
+pub unsafe fn texte(dc: HDC, s: &str, boite: &mut RECT, genre: DRAW_TEXT_FORMAT) {
+    if !s.is_empty() {
+        DrawTextW(dc, &mut s.encode_utf16().collect::<Vec<u16>>(), boite, genre);
+    }
+}
+
 unsafe fn dessiner_vignette(d: &DRAWITEMSTRUCT) {
     let cible = d.hwndItem.0 as isize;
     let Some(ch) = lire(|e| e.champs.iter().find(|x| x.1 == cible).map(|x| x.0)) else { return };
+    if let Champ::Createur(id) = ch {
+        return createur::pastille(d, id);
+    }
     let Some((nom, phrase, image, choisi)) = contenu(ch) else { return };
     let (police, titre) = lire(|e| (e.police, e.titre));
     let k = ppp(GetParent(d.hwndItem).unwrap_or_default()) as f32 / 96.0;
@@ -565,7 +588,7 @@ unsafe fn dessiner_vignette(d: &DRAWITEMSTRUCT) {
     let mut boite = RECT { left: x + w + px(8.0), top: r.top + px(6.0), right: r.right - px(6.0), bottom: r.bottom - px(3.0) };
     let ecrire = |s: &str, p: isize, boite: &mut RECT, genre: DRAW_TEXT_FORMAT| {
         let avant = SelectObject(dc, HGDIOBJ(p as *mut _));
-        DrawTextW(dc, &mut s.encode_utf16().collect::<Vec<u16>>(), boite, genre | DT_NOPREFIX);
+        texte(dc, s, boite, genre | DT_NOPREFIX);
         SelectObject(dc, avant);
     };
     ecrire(&nom, titre, &mut boite, DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -635,7 +658,7 @@ impl Mise {
         let dc = GetDC(Some(self.f));
         let avant = SelectObject(dc, HGDIOBJ(self.police as *mut _));
         let mut r = RECT { left: 0, top: 0, right: self.px(l), bottom: 0 };
-        DrawTextW(dc, &mut texte.encode_utf16().collect::<Vec<u16>>(), &mut r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        self::texte(dc, texte, &mut r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
         SelectObject(dc, avant);
         ReleaseDC(Some(self.f), dc);
         let ht = (r.bottom as f32 / self.k).ceil() as i32 + 2;
@@ -881,6 +904,7 @@ unsafe fn construire_page(m: &Mise, c: &Config, e: &Ecran, x: i32, mut y: i32, l
             y += 28;
             m.case(Champ::PerfSombre, tr("Dark dials", "Cadrans sombres"), e.perf_sombre, x, y, 300);
             y += 32;
+            y = construire_choix_perfs(m, c, e.perf_programmes, x, y, l);
             y = m.paragraphe(
                 tr(
                     "Processor temperature: needs HWiNFO running, with the sensor ticked “Report value in Gadget”.",
@@ -891,6 +915,58 @@ unsafe fn construire_page(m: &Mise, c: &Config, e: &Ecran, x: i32, mut y: i32, l
         }
     }
     y
+}
+
+/// La page Performances à cocher : vitre du bas, disques et cadrans.
+unsafe fn construire_choix_perfs(m: &Mise, c: &Config, programmes: bool, x: i32, mut y: i32, l: i32) -> i32 {
+    let p = &c.perfs;
+    m.intertitre(tr("Network, memory, disks and dials: same on every screen", "Réseau, mémoire, disques et cadrans : les mêmes sur tous les écrans"), x, y, l);
+    y += 26;
+    // Les cases disent ce que la page montre : rien de coché, réseau et mémoire reviennent.
+    let programmes = programmes && !c.masque;
+    let reseau = p.droite(true, programmes).0;
+    let memoires = p.droite(crate::perfs::reseau_present(), programmes).1;
+    m.case(Champ::PerfReseau, tr("Network", "Réseau"), reseau, x, y, 120);
+    m.case(Champ::PerfMemoires, tr("Memory and video memory", "Mémoire et mémoire vidéo"), memoires, x + 130, y, 260);
+    y += 34;
+    m.intertitre(tr("Disks (short name optional)", "Disques (nom court facultatif)"), x, y, l);
+    y += 26;
+    let presents = crate::perfs::disques_presents();
+    if presents.is_empty() {
+        y = m.paragraphe(tr("Open the Performance page to see your disks.", "Ouvrez la page Performances pour voir vos disques."), x, y, l);
+    }
+    let vus = p.retenus(&presents);
+    for d in &presents {
+        let rang = d.lettre.as_bytes()[0] - b'A';
+        let texte = format!("{} {}", d.lettre, d.nom.replace('&', "&&"));
+        m.case(Champ::PerfDisque(rang), &texte, vus.iter().any(|v| v.lettre == d.lettre), x, y, 240);
+        let c = m.champ(Champ::PerfNom(rang), w!("EDIT"), &p.nom(&d.lettre), WS_BORDER.0 | ES_AUTOHSCROLL as u32, x + 250, y - 1, 160, 24);
+        SendMessageW(c, EM_SETLIMITTEXT, Some(WPARAM(crate::perfs::NOM_MAX)), None);
+        y += 28;
+    }
+    y += 6;
+    m.intertitre(tr("Dials", "Cadrans"), x, y, l);
+    y += 28;
+    // Dans l'ordre de `Jauge::TOUTES`.
+    let jauges = choix(
+        ["Automatic", "Processor", "Graphics card", "Memory", "GPU temperature", "System disk", "Network"],
+        ["Automatique", "Processeur", "Carte graphique", "Mémoire", "Température du GPU", "Disque système", "Réseau"],
+    );
+    for (i, nom) in [tr("Left", "Gauche"), tr("Middle", "Milieu"), tr("Right", "Droite")].into_iter().enumerate() {
+        let sel = p.cadrans[i].and_then(|j| crate::perfs::Jauge::TOUTES.iter().position(|&t| t == j)).map_or(0, |n| n + 1);
+        m.etiquette(nom, x, y, 110);
+        m.liste(Champ::PerfCadran(i as u8), &jauges, sel, x + 120, y, 220);
+        y += 32;
+    }
+    y + 6
+}
+
+/// Un nom court saisi est enregistré quand on quitte son champ.
+unsafe fn quitter_nom(ch: Champ, rang: u8, champ: HWND) {
+    let mut t = [0u16; 64];
+    let n = GetWindowTextW(champ, &mut t).max(0) as usize;
+    let lettre = char::from(b'A' + rang).to_string();
+    changer(ch, |c| c.perfs.nommer(&lettre, &String::from_utf16_lossy(&t[..n])));
 }
 
 /// Ce qui change les pages tout seul : musique, heure, et pannes dans la version `perso`.
@@ -1004,6 +1080,26 @@ unsafe fn rafraichir_ambiance() {
     }
 }
 
+/// La disposition en un clic, avec ce qu'elle donne sur les écrans branchés.
+unsafe fn construire_disposition(m: &Mise, nombre: usize, x: i32, y: i32, l: i32) -> i32 {
+    m.bouton(Champ::TroisEcrans, tr("Three screens", "Trois écrans"), x, y, 170);
+    let phrase = match nombre {
+        1 => tr(
+            "One screen: Brain, taking turns with Performance and Clock. Turns on the Obsidian option; without a vault, Brain shows a sample network.",
+            "Un écran : Cerveau, en alternance avec Performances et Horloge. Active l'option Obsidian ; sans coffre, Cerveau montre un réseau d'exemple.",
+        ),
+        2 => tr(
+            "Brain on the main screen, Performance on the other. Turns on the Obsidian option; without a vault, Brain shows a sample network.",
+            "Cerveau sur l'écran principal, Performances sur l'autre. Active l'option Obsidian ; sans coffre, Cerveau montre un réseau d'exemple.",
+        ),
+        _ => tr(
+            "Brain on the main screen, Clock and Performance on two others. Turns on the Obsidian option; without a vault, Brain shows a sample network.",
+            "Cerveau sur l'écran principal, Horloge et Performances sur deux autres. Active l'option Obsidian ; sans coffre, Cerveau montre un réseau d'exemple.",
+        ),
+    };
+    m.paragraphe(phrase, x + 182, y, l - 182).max(y + 28) + 10
+}
+
 unsafe fn construire() {
     let Some(f) = poignee() else { return };
     let c = crate::accueil::reglages();
@@ -1053,6 +1149,7 @@ unsafe fn construire() {
     if onglet == 0 {
         m.creer(crate::nom::PLAN, "", 0, x, y, l, 130, 1);
         y += 142;
+        y = construire_disposition(&m, ecrans.len(), x, y, l);
         let e = &c.ecrans[sel];
         let numeros: Vec<String> = ecrans.iter().take(crate::config::MAX_ECRANS).enumerate().map(|(i, _)| format!("{} · {}", i + 1, nom_page(c.ecrans[i].page))).collect();
         let numeros: Vec<&str> = numeros.iter().map(String::as_str).collect();
@@ -1079,6 +1176,11 @@ unsafe fn construire() {
             }
             y += 36;
         }
+        if !avance && e.page == PERFS {
+            m.etiquette(tr("Disks and dials to show", "Disques et cadrans à montrer"), x, y + 2, 240);
+            m.bouton(Champ::VoirAvance, tr("Choose…", "Choisir…"), x + 250, y - 4, 120);
+            y += 36;
+        }
         if avance {
             y = construire_page(&m, &c, e, x, y, l) + 6;
             y = construire_automatismes(&m, &c, ecrans.len(), x, y, l) + 8;
@@ -1088,11 +1190,16 @@ unsafe fn construire() {
             m.bouton(Champ::Reinitialiser, tr("Reset this page", "Réinitialiser cette page"), x + l - 200, y, 200);
         }
         y += 40;
+    } else if onglet == 1 && createur::PROPOSE && createur::VISIBLE.load(Ordering::Relaxed) {
+        y = createur::construire(&m, x, y, l);
     } else if onglet == 1 {
         y = construire_ambiances(&m, crate::ambiance::en_cours(&c, ecrans.len()), x, y, l);
         // Au-dessus des vignettes : en dessous, il fallait faire défiler pour les trouver.
         m.intertitre(tr("Theme", "Thème"), x, y, 90);
         m.bouton(Champ::ThemeImporter, tr("Import a theme (.zip)…", "Importer un thème (.zip)…"), x + l - 200, y - 5, 200);
+        if createur::PROPOSE {
+            m.bouton(Champ::Createur(createur::OUVRIR), tr("Create a theme…", "Créer un thème…"), x + l - 372, y - 5, 164);
+        }
         y += 28;
         m.case(Champ::ThemeHasard, tr("A random theme at each start", "Un thème au hasard à chaque démarrage"), c.theme_hasard, x, y, l);
         y += 30;
@@ -1103,7 +1210,7 @@ unsafe fn construire() {
             y = m.paragraphe(&format!("{} {dossier}. {raison}", tr("Theme not shown:", "Thème écarté :")), x, y, l);
         }
         m.bouton(Champ::Partager, tr("Share my desktop", "Partager mon bureau"), x, y, 170);
-        y += 38;
+        y = createur::exporter(&m, c.theme, x, y, l);
         m.etiquette(tr("Brightness", "Luminosité"), x, y, 130);
         m.liste(Champ::Luminosite, &luminosites(), c.luminosite, x + 140, y, 180);
         y += 34;
@@ -1170,6 +1277,11 @@ fn themes_animal() -> Vec<usize> {
     crate::themes::liste().into_iter().map(|t| t.0).filter(|&i| i < crate::commun::THEMES.len()).collect()
 }
 
+/// Pour `--apercu reglages1 … --createur` : la vue remplie d'un exemple. Sans effet tant que `createur::PROPOSE` est à `false`.
+pub fn voir_createur() {
+    createur::exemple();
+}
+
 /// Pour `--apercu reglages2 … --animal`.
 pub fn voir_animal() {
     compagnon::ANIMAL.store(true, Ordering::Relaxed);
@@ -1203,6 +1315,9 @@ fn resume_animaux(tenue: bool) -> String {
     let mut lignes: Vec<String> = titres.into_iter().zip(groupes).filter(|(_, g)| !g.is_empty()).map(|(t, g)| format!("{t}{} {}", tr(":", " :"), g.join(", "))).collect();
     if !tenue {
         lignes.push(tr("“Theme outfit” is unticked (right-click menu): pets made for one theme and supplied costumes are not shown.", "« Tenue du thème » est décochée (menu du clic droit) : les animaux faits pour un thème et les costumes livrés ne sont pas montrés.").into());
+    }
+    if crate::compagnons::actif() {
+        lignes.insert(0, tr("An imported companion is shown instead of your pet.", "Un compagnon importé est affiché à la place de votre animal.").into());
     }
     lignes.join("\n")
 }
@@ -1592,6 +1707,15 @@ fn changer(ch: Champ, f: impl FnOnce(&mut Config)) {
     crate::appliquer(c);
 }
 
+/// Un thème vient d'être supprimé : ni « Annuler » ni les vignettes ne doivent le ramener.
+fn oublier_theme(rang: usize, repli: usize) {
+    lire(|e| e.annulations.iter_mut().filter(|c| c.theme == rang).for_each(|c| crate::config::choisir_theme(c, repli)));
+    // Un nouveau thème du même nom aurait les mêmes chemins.
+    if let Some(m) = MINIS.lock().ok().as_mut().and_then(|m| m.as_mut()) {
+        m.retain(|cle, _| !cle.0.starts_with(&crate::themes::theme(rang).dossier));
+    }
+}
+
 /// Réglage Cerveau d'un écran ; en panorama, les écrans qui le partagent suivent.
 fn changer_cerveau(ch: Champ, ecran: usize, f: impl FnOnce(&mut Cfg)) {
     changer(ch, |c| {
@@ -1616,6 +1740,7 @@ unsafe fn action(ch: Champ, valeur: usize) {
     match ch {
         Champ::Onglet(n) => {
             lire(|e| (e.onglet, e.defile) = (n, 0));
+            createur::VISIBLE.store(false, Ordering::Relaxed);
             reconstruire = true;
         }
         // Une façon de voir les réglages : hors de « Annuler ».
@@ -1627,6 +1752,14 @@ unsafe fn action(ch: Champ, valeur: usize) {
         }
         Champ::Ambiance(i) => {
             changer(ch, |c| crate::ambiance::appliquer(c, i));
+            reconstruire = true;
+        }
+        Champ::TroisEcrans => {
+            // La page Cerveau n'est proposée qu'avec l'option Obsidian ; « Annuler » ne la recoupe pas.
+            if !crate::perso::obsidian().actif {
+                donnees::activer_obsidian(true);
+            }
+            changer(ch, |c| crate::disposition::appliquer(c, &crate::principaux()));
             reconstruire = true;
         }
         Champ::Devant => {
@@ -1740,6 +1873,7 @@ unsafe fn action(ch: Champ, valeur: usize) {
         }
         Champ::ThemeImporter => reconstruire = crate::partage::importer_theme(f),
         Champ::Partager => crate::partage::partager(),
+        Champ::Createur(id) => reconstruire = createur::action(f, id),
         Champ::ThemeHasard => changer(ch, |c| c.theme_hasard = coche),
         Champ::Style => {
             changer_cerveau(ch, sel, |v| cerveau::apply_style_preset(v, valeur));
@@ -1760,8 +1894,47 @@ unsafe fn action(ch: Champ, valeur: usize) {
         Champ::SuiviAnim => changer(ch, |c| c.ecrans[sel].suivi_anim = valeur.min(2)),
         Champ::SuiviFrise => changer(ch, |c| c.ecrans[sel].suivi_frise = coche),
         Champ::PerfPeriode => changer(ch, |c| c.ecrans[sel].perf_periode = valeur.min(3)),
-        Champ::PerfProgrammes => changer(ch, |c| c.ecrans[sel].perf_programmes = coche),
+        // Des trois cases de la partie droite, la dernière reste cochée.
+        Champ::PerfProgrammes => {
+            changer(ch, |c| {
+                if coche || c.perfs.reseau || c.perfs.memoires {
+                    c.ecrans[sel].perf_programmes = coche;
+                }
+            });
+            reconstruire = true;
+        }
         Champ::PerfSombre => changer(ch, |c| c.ecrans[sel].perf_sombre = coche),
+        Champ::PerfReseau | Champ::PerfMemoires => {
+            let present = crate::perfs::reseau_present();
+            changer(ch, |c| {
+                let programmes = c.ecrans[sel].perf_programmes && !c.masque;
+                let mut p = c.perfs;
+                let reste = if ch == Champ::PerfReseau {
+                    p.reseau = coche;
+                    p.droite(true, programmes).0
+                } else {
+                    p.memoires = coche;
+                    p.droite(present, programmes).1
+                };
+                // Une case que la page montrerait quand même ne se décoche pas.
+                if coche || !reste {
+                    c.perfs = p;
+                }
+            });
+            reconstruire = true;
+        }
+        Champ::PerfDisque(rang) => {
+            let presents = crate::perfs::disques_presents();
+            changer(ch, |c| c.perfs.cocher(&presents, &char::from(b'A' + rang).to_string(), coche));
+            // Le dernier disque se recoche.
+            reconstruire = true;
+        }
+        Champ::PerfNom(_) => {}
+        Champ::PerfCadran(i) => {
+            let j = valeur.checked_sub(1).and_then(|n| crate::perfs::Jauge::TOUTES.get(n).copied());
+            changer(ch, |c| c.perfs.regler_cadran(usize::from(i), j));
+            reconstruire = true;
+        }
         Champ::Langue => {
             changer(ch, |c| c.langue = valeur.min(2) as u8);
             let _ = SetWindowTextW(f, &HSTRING::from(format!("{} · {}", crate::nom::NOM, tr("settings", "réglages"))));
@@ -1813,7 +1986,10 @@ unsafe fn action(ch: Champ, valeur: usize) {
         }
         Champ::Reinitialiser => {
             if onglet == 0 {
+                let branches = crate::accueil::ecrans().len();
                 changer(ch, |c| {
+                    // Les choix communs restent si un autre écran montre aussi Performances.
+                    let ailleurs = c.ecrans.iter().take(branches).enumerate().any(|(i, e)| i != sel && (e.page == PERFS || e.alternance & (1 << PERFS) != 0));
                     let e = &mut c.ecrans[sel];
                     let d = Ecran::DEFAULT;
                     match e.page {
@@ -1826,7 +2002,12 @@ unsafe fn action(ch: Champ, valeur: usize) {
                         CIEL => e.ciel = d.ciel,
                         MUSIQUE => e.musique = d.musique,
                         ATELIER => e.atelier = d.atelier,
-                        _ => (e.perf_periode, e.perf_programmes, e.perf_sombre) = (d.perf_periode, d.perf_programmes, d.perf_sombre),
+                        _ => {
+                            (e.perf_periode, e.perf_programmes, e.perf_sombre) = (d.perf_periode, d.perf_programmes, d.perf_sombre);
+                            if !ailleurs {
+                                c.perfs = Config::DEFAULT.perfs;
+                            }
+                        }
                     }
                 });
             }
@@ -1916,8 +2097,12 @@ unsafe extern "system" fn procedure(f: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             } else if code == EN_KILLFOCUS {
                 if let Champ::Donnees(id) = champ {
                     donnees::quitter(f, id);
+                } else if let Champ::Createur(id) = champ {
+                    createur::quitter(id);
                 } else if let Champ::Compagnon(id) = champ {
                     compagnon::quitter(id);
+                } else if let Champ::PerfNom(rang) = champ {
+                    quitter_nom(champ, rang, enfant);
                 }
             } else if code == BN_CLICKED {
                 let v = SendMessageW(enfant, BM_GETCHECK, None, None).0.max(0) as usize;
@@ -1985,6 +2170,8 @@ unsafe extern "system" fn procedure(f: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         RECONSTRUIRE => {
             if wp.0 == 1 {
                 donnees::recevoir();
+            } else if wp.0 == createur::CREE {
+                createur::recevoir();
             }
             construire();
             ajuster_hauteur(f);
@@ -2152,6 +2339,38 @@ mod tests {
         c.ecrans[1].alternance = 1 << MUSIQUE;
         (c.scenes_actives, c.theme_hasard, c.masque, c.pause_auto) = (true, true, true, false);
         assert_eq!(nombres(&c), [2, 1, 0, 1, 1]);
+    }
+
+    /// Plantage du 31/12/2026 : la vignette d'un thème sans phrase ni auteur (dans USER32, dès l'affichage d'Apparence).
+    #[test]
+    fn une_vignette_sans_phrase_se_dessine() {
+        use super::*;
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            for genre in [DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL | DT_NOPREFIX, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX] {
+                for s in ["", "x"] {
+                    let mut boite = RECT { left: 0, top: 0, right: 90, bottom: 30 };
+                    texte(dc, s, &mut boite, genre);
+                }
+            }
+            let _ = DeleteDC(dc);
+        }
+    }
+
+    /// Le créateur de thème est mis de côté : ni bouton, ni vue, même demandée.
+    #[test]
+    fn apparence_sans_createur_de_theme() {
+        use super::*;
+        unsafe {
+            crate::config::sans_dossier();
+            crate::perso::fictif();
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+            voir_createur();
+            lire(|e| (e.onglet, e.avance) = (1, Some(true)));
+            creer(Some((780, 720))).unwrap();
+            let a = |ch| lire(|e| e.champs.iter().any(|x| x.0 == ch));
+            assert!(a(Champ::ThemeImporter) && !a(Champ::Createur(createur::OUVRIR)));
+        }
     }
 
     #[test]

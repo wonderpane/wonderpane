@@ -276,7 +276,7 @@ unsafe fn chercher(f: HWND) {
     lire(|e| e.cherchee = q.clone());
     remplir(f, &[tr("Searching…", "Recherche…")]);
     let fenetre = f.0 as isize;
-    std::thread::spawn(move || {
+    crate::commun::fil("ville", move || {
         let r = lieu::chercher(&q);
         if let Ok(mut x) = REPONSE.lock() {
             *x = Some(r);

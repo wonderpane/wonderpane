@@ -406,7 +406,7 @@ pub fn lancer(question: String, principale: HWND) -> String {
     }
     r.enregistrer();
     let principale = principale.0 as isize;
-    std::thread::spawn(move || {
+    crate::commun::fil("ia", move || {
         let cle = adresse(&r.adresse).ok().and_then(|a| lire_cle(&cible(&a)));
         let texte = demander(&r, cle.as_deref(), &question, &contexte(&r), DELAI_MS).unwrap_or_else(|e| e.texte());
         if let Ok(mut x) = REPONSE.lock() {

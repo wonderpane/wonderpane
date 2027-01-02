@@ -4,6 +4,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use windows::core::{Error, Interface, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{E_FAIL, GENERIC_READ, HWND};
@@ -59,6 +60,43 @@ pub unsafe fn cible_rendu(factory: &ID2D1Factory, hwnd: HWND, w: u32, h: u32) ->
     let rtp = D2D1_RENDER_TARGET_PROPERTIES { dpiX: 96.0, dpiY: 96.0, ..Default::default() };
     let hp = D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd, pixelSize: D2D_SIZE_U { width: w, height: h }, presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY };
     cible_rendu_avec(factory, &rtp, &hp)
+}
+
+/// Une page lente gardée en image pendant que la pluie ou la neige tombe dessus. `T` : ce qu'elle montre.
+/// Vide quand rien ne tombe : la page est alors dessinée directement, sans mémoire en plus.
+pub struct Garde<T>(Option<(ID2D1BitmapRenderTarget, T, Instant)>);
+
+/// Le rythme ordinaire de ces pages (`periode` dans main.rs), moins la marge de la minuterie.
+fn a_refaire(meme: bool, age: Duration) -> bool {
+    !meme || age >= Duration::from_millis(1950)
+}
+
+impl<T: PartialEq> Garde<T> {
+    pub const VIDE: Garde<T> = Garde(None);
+
+    pub fn image(&self, montre: &T) -> Option<ID2D1Bitmap> {
+        let (c, vu, quand) = self.0.as_ref()?;
+        if a_refaire(vu == montre, quand.elapsed()) { None } else { unsafe { c.GetBitmap() }.ok() }
+    }
+
+    /// Où redessiner la page : la même cible, ou une nouvelle, au format et au lissage de l'écran.
+    pub unsafe fn cible(&mut self, rt: &ID2D1RenderTarget) -> Option<ID2D1BitmapRenderTarget> {
+        if let Some((c, ..)) = self.0.take() {
+            return Some(c);
+        }
+        let mut f = rt.GetPixelFormat();
+        // Un écran est opaque ; non précisé, le format par défaut serait transparent et le texte lissé autrement.
+        if f.alphaMode == D2D1_ALPHA_MODE_UNKNOWN {
+            f.alphaMode = D2D1_ALPHA_MODE_IGNORE;
+        }
+        let c = rt.CreateCompatibleRenderTarget(None, None, Some(&f), D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE).ok()?;
+        c.SetTextAntialiasMode(rt.GetTextAntialiasMode());
+        Some(c)
+    }
+
+    pub fn garder(&mut self, c: ID2D1BitmapRenderTarget, montre: T) {
+        self.0 = Some((c, montre, Instant::now()));
+    }
 }
 
 /// Masquer les montants et les noms (Ctrl+Alt+M).
@@ -274,6 +312,11 @@ unsafe fn decoder(p: &std::path::Path) -> Option<Pixels> {
     Some((w, h, pixels))
 }
 
+/// Un fil avec un nom court, que Windows garde : `outils/essai.ps1` dit ainsi lequel consomme.
+pub fn fil<T: Send + 'static>(nom: &str, f: impl FnOnce() -> T + Send + 'static) -> std::thread::JoinHandle<T> {
+    std::thread::Builder::new().name(nom.into()).spawn(f).expect("fil")
+}
+
 /// Vrai quand le décor d'une page est prêt à poser ; sinon lance son décodage.
 pub fn preparer_decor(page: &str) -> bool {
     let Some(chemin) = courant().image(page) else { return true };
@@ -283,7 +326,7 @@ pub fn preparer_decor(page: &str) -> bool {
         return etat.is_some();
     }
     d.push((nom.clone(), None));
-    std::thread::spawn(move || {
+    fil("décor", move || {
         let pixels = unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
             decoder(&chemin)
@@ -463,7 +506,13 @@ struct Polices {
 thread_local! {
     static POLICES: OnceCell<Option<Polices>> = const { OnceCell::new() };
     static FORMATS: RefCell<HashMap<(usize, i32, i32), IDWriteTextFormat>> = RefCell::new(HashMap::new());
+    static MISES: RefCell<HashMap<CleMise, IDWriteTextLayout>> = RefCell::new(HashMap::new());
 }
+
+/// Texte, famille, graisse, taille (en quarts), largeur, hauteur, plusieurs lignes : tout ce qui fixe une mise en page.
+type CleMise = (String, usize, i32, i32, u32, u32, bool);
+/// Mises en page gardées : d'une image à l'autre, presque tous les textes d'une page sont les mêmes.
+const MISES_MAX: usize = 300;
 
 /// Sans empattements : Source Sans (celle de la page web) si son fichier est là, sinon Segoe UI.
 /// Avec empattements : Cambria. La variante web de Source Serif sortait avec des lettres de graisses inégales.
@@ -548,6 +597,44 @@ pub unsafe fn texte_borne(
     aligne: Aligne,
     lignes: bool,
 ) -> f32 {
+    poser_texte(rt, brosse, None, s, famille, graisse, taille, x, y, largeur, hauteur, aligne, lignes)
+}
+
+/// Un texte sur une ligne et son ombre, deux unités plus bas à droite : une seule mise en page pour les deux.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn texte_ombre(
+    rt: &ID2D1RenderTarget,
+    brosse: &ID2D1SolidColorBrush,
+    ombre: D2D1_COLOR_F,
+    couleur: D2D1_COLOR_F,
+    s: &str,
+    famille: usize,
+    graisse: i32,
+    taille: f32,
+    x: f32,
+    y: f32,
+    largeur: f32,
+    aligne: Aligne,
+) {
+    poser_texte(rt, brosse, Some((ombre, couleur)), s, famille, graisse, taille, x, y, largeur, 1000.0, aligne, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn poser_texte(
+    rt: &ID2D1RenderTarget,
+    brosse: &ID2D1SolidColorBrush,
+    ombre: Option<(D2D1_COLOR_F, D2D1_COLOR_F)>,
+    s: &str,
+    famille: usize,
+    graisse: i32,
+    taille: f32,
+    x: f32,
+    y: f32,
+    largeur: f32,
+    hauteur: f32,
+    aligne: Aligne,
+    lignes: bool,
+) -> f32 {
     let Some(mise) = mise(s, famille, graisse, taille, largeur, hauteur, lignes) else { return 0.0 };
     let _ = mise.SetTextAlignment(match aligne {
         Aligne::Gauche => DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -564,6 +651,11 @@ pub unsafe fn texte_borne(
             rt.SetTextRenderingParams(r);
         }
     });
+    if let Some((ombre, couleur)) = ombre {
+        brosse.SetColor(&ombre);
+        rt.DrawTextLayout(pt(gauche + 2.0, y + 2.0), &mise, brosse, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        brosse.SetColor(&couleur);
+    }
     rt.DrawTextLayout(pt(gauche, y), &mise, brosse, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     let mut m = DWRITE_TEXT_METRICS::default();
     let _ = mise.GetMetrics(&mut m);
@@ -579,7 +671,24 @@ pub unsafe fn texte_borne(
     m.widthIncludingTrailingWhitespace
 }
 
+/// La mise en page d'un texte, gardée. L'alignement n'en fait pas partie : `poser_texte` le fixe à chaque dessin.
 unsafe fn mise(s: &str, famille: usize, graisse: i32, taille: f32, largeur: f32, hauteur: f32, lignes: bool) -> Option<IDWriteTextLayout> {
+    let cle = (s.to_string(), famille, graisse, (taille * 4.0).round() as i32, largeur.to_bits(), hauteur.to_bits(), lignes);
+    if let Some(m) = MISES.with(|m| m.borrow().get(&cle).cloned()) {
+        return Some(m);
+    }
+    let neuve = nouvelle_mise(s, famille, graisse, taille, largeur, hauteur, lignes)?;
+    MISES.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= MISES_MAX {
+            m.clear();
+        }
+        m.insert(cle, neuve.clone());
+    });
+    Some(neuve)
+}
+
+unsafe fn nouvelle_mise(s: &str, famille: usize, graisse: i32, taille: f32, largeur: f32, hauteur: f32, lignes: bool) -> Option<IDWriteTextLayout> {
     POLICES.with(|cell| {
         let p = cell.get_or_init(|| polices().ok()).as_ref()?;
         let cle = (famille, graisse, (taille * 4.0).round() as i32);
@@ -631,7 +740,23 @@ pub unsafe fn ajuste(s: &str, famille: usize, graisse: i32, taille: f32, largeur
 
 #[cfg(test)]
 mod tests {
-    use super::cadrage;
+    use super::{a_refaire, cadrage, mise, Duration, MISES, MISES_MAX, SANS};
+
+    #[test]
+    fn mise_en_page_gardee_sans_s_accumuler() {
+        let m = |s: &str, largeur: f32| unsafe { mise(s, SANS, 400, 30.0, largeur, 1000.0, false).unwrap() };
+        assert!(m("12 %", 190.0) == m("12 %", 190.0));
+        assert!(m("12 %", 190.0) != m("13 %", 190.0) && m("12 %", 190.0) != m("12 %", 191.0));
+        (0..2 * MISES_MAX).for_each(|i| drop(m(&i.to_string(), 190.0)));
+        assert!(MISES.with(|v| v.borrow().len()) <= MISES_MAX);
+    }
+
+    #[test]
+    fn page_gardee_deux_secondes() {
+        assert!(!a_refaire(true, Duration::ZERO) && !a_refaire(true, Duration::from_millis(1900)));
+        assert!(a_refaire(true, Duration::from_secs(2)));
+        assert!(a_refaire(false, Duration::ZERO));
+    }
 
     #[test]
     fn la_planche_n_est_jamais_coupee_hors_16_9() {

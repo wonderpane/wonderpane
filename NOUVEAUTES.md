@@ -1,5 +1,17 @@
 # Nouveautés
 
+## 0.9.0 (2027-01-02)
+- Importez un compagnon : choisissez un fichier .zip qu'on vous a donné (Réglages, Mon compagnon). Des images seulement, jamais un programme.
+- Partagez votre animal : « Exporter mon animal » en fait un fichier que vos amis peuvent importer.
+- La page Performances à votre goût : choisissez les disques à montrer et donnez-leur un nom court, choisissez les trois cadrans, montrez ou cachez le réseau et la mémoire. Sans rien changer, elle reste automatique.
+- « Trois écrans » en un clic (Réglages, Mes écrans) : Cerveau sur l'écran principal, Horloge et Performances sur les autres. Marche aussi avec un ou deux écrans, et active l'option Obsidian ; sans notes Obsidian, Cerveau montre un exemple.
+- L'option Obsidian se trouve plus facilement : elle est visible dans les réglages simples (Mes données).
+- Nuages, brume et lumière du soleil sont plus doux, et passent derrière les textes et les cadrans.
+- Cerveau, Musique, la pluie et la neige demandent moins au processeur. L'ambiance Spectacle est plus légère aussi.
+- Vous pouvez supprimer un thème importé, ou l'exporter à nouveau (Réglages, Apparence). Un thème supprimé va à la corbeille.
+- Corrigé : les réglages pouvaient se fermer tout seuls avec un thème importé sans description ni auteur.
+- Sous Windows 10, la version 1607 (2016) ou une plus récente est nécessaire.
+
 ## 0.8.0 (2026-12-31)
 - Trois ambiances en un clic : Calme, Équilibré et Spectacle.
 - Réglages plus simples : décochez « Tous les réglages » pour ne garder que l'essentiel.

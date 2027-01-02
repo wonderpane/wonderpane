@@ -21,7 +21,9 @@ mod astro;
 mod atelier;
 mod ciel;
 mod commun;
+mod compagnons;
 mod diagnostic;
+mod disposition;
 mod etoiles;
 mod horloge;
 mod http;
@@ -30,6 +32,7 @@ mod message;
 mod question;
 mod langue;
 mod lieu;
+mod lutins;
 mod materiel;
 mod moniteurs;
 mod maj;
@@ -38,6 +41,8 @@ mod nom;
 mod config;
 mod controle;
 mod creation;
+mod creer_theme;
+mod decor;
 mod economie;
 mod effets;
 mod messager;
@@ -47,6 +52,7 @@ mod perso;
 mod retirer;
 mod scenes;
 mod partage;
+mod photo;
 mod theme_zip;
 mod themes;
 mod unites;
@@ -99,7 +105,7 @@ static SEL: AtomicI32 = AtomicI32::new(0);
 // ---------------------------------------------------------------- heure locale (kernel32, sans dépendance)
 
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq)]
 pub struct SysTime {
     pub year: u16,
     pub month: u16,
@@ -419,6 +425,13 @@ enum Cible {
     Atelier(Box<atelier::Cible>),
 }
 
+impl Drop for Cible {
+    /// Avant la cible elle-même : la planche des effets la retiendrait.
+    fn drop(&mut self) {
+        effets::liberer();
+    }
+}
+
 impl Cible {
     fn page(&self) -> u8 {
         match self {
@@ -520,6 +533,12 @@ pub fn appliquer(c: Config) {
         if nouveau_theme {
             config::choisir_theme(&mut a.cfg, c.theme);
             commun::choisir_theme(c.theme);
+            let mut g = (*a.g).clone();
+            g.suivre_theme();
+            a.g = Rc::new(g);
+            for anim in a.anims.iter_mut() {
+                anim.sim.g = a.g.clone();
+            }
             for s in a.screens.iter_mut() {
                 s.cible = None;
             }
@@ -535,6 +554,12 @@ pub fn appliquer(c: Config) {
 /// Rectangles des écrans, de gauche à droite.
 pub fn ecrans() -> Vec<RECT> {
     avec(|a| a.screens.iter().map(|s| s.rc).collect()).unwrap_or_default()
+}
+
+/// Pour chaque écran, de gauche à droite : est-ce l'écran principal ?
+pub fn principaux() -> Vec<bool> {
+    let principal = unsafe { primary_monitor().0 };
+    avec(|a| a.screens.iter().map(|s| s.mon == principal).collect()).unwrap_or_default()
 }
 
 /// Rectangle et page montrée de chaque écran.
@@ -641,6 +666,8 @@ fn decor(page: u8) -> &'static str {
     match page {
         CERVEAU => "cerveau",
         SUIVI => "suivi",
+        // L'Horloge a son décor si le thème en donne un, sinon celui du Ciel.
+        HORLOGE if commun::courant().image("horloge").is_some() => "horloge",
         CIEL | HORLOGE => "ciel",
         MUSIQUE => "musique",
         ATELIER => "atelier",
@@ -768,11 +795,13 @@ impl App {
     }
 
     fn regler_mesures(&self) {
-        let periode = (0..self.screens.len())
-            .filter(|&i| self.page(i) == PERFS && self.screens[i].regime != Regime::Arret && !self.paused && !self.locked)
-            .map(|i| PERF_PERIODES[self.cfg.ecrans[i].perf_periode] * 1000)
-            .min();
-        perfs::regler(periode.unwrap_or(0));
+        let vus = || {
+            (0..self.screens.len())
+                .filter(|&i| self.page(i) == PERFS && self.screens[i].regime != Regime::Arret && !self.paused && !self.locked)
+                .map(|i| &self.cfg.ecrans[i])
+        };
+        let periode = vus().map(|e| PERF_PERIODES[e.perf_periode] * 1000).min();
+        perfs::regler(periode.unwrap_or(0), vus().any(|e| e.perf_programmes));
         #[cfg(feature = "perso")]
         bourse::activer((0..self.screens.len()).any(|i| self.page(i) == ACTIONS && self.periode(i).is_some()));
         let visible = |i: usize| self.periode(i).is_some();
@@ -795,7 +824,7 @@ impl App {
             return Some(2000);
         }
         // Ce qui tombe ou clignote demande au moins 15 images par seconde.
-        let meteo_vive = if effets::courants().anime() { 66 } else { u32::MAX };
+        let meteo_vive = if effets::animes() { 66 } else { u32::MAX };
         let plafond = FPSS[self.cfg.fluidite_max];
         let base = match self.page(i) {
             CERVEAU => 1000 / FPSS[e.cerveau.fps].min(plafond),
@@ -1046,6 +1075,7 @@ impl App {
                 Some(Cible::Suivi(t)) => t.dessiner(if eco { 0 } else { e.suivi_anim }, e.suivi_frise, lum),
                 Some(Cible::Perfs(t)) => {
                     t.sombre = e.perf_sombre;
+                    t.choix = self.cfg.perfs;
                     t.dessiner(e.perf_programmes, lum)
                 }
                 #[cfg(feature = "perso")]
@@ -1599,7 +1629,7 @@ unsafe fn run() -> Result<()> {
     if let Some(d) = config::dossier() {
         let _ = std::fs::remove_file(d.join("debug.txt"));
     }
-    dbg(&format!("démarrage v5 (pages), mode {mode}, sélection d'écran {sel}"));
+    dbg(&format!("démarrage {} (pages), mode {mode}, sélection d'écran {sel}", nouveaute::VERSION));
     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
     config::reprendre_ancien_dossier();

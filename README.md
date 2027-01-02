@@ -20,15 +20,17 @@ Each screen shows its own page, or alternates between several.
 
 ## Also
 - Six themes: Steampunk, Bokeh & dew, Celestial astrolabe, Cortex & synapses, Ink & gold leaf, Night topography. Import others as a `.zip` of images, and export a picture of your desktop with example data.
-- A companion lives on your desktop. You can turn it off. It can also be built from a photo of your pet, by copying ready-made texts into the image AI of your choice.
+- The Performance page shows what you choose: disks (with a short name), three dials, network, memory. Automatic if you change nothing.
+- One page per screen in one click: **Three screens** (Settings, **My screens**) sets Brain (an Obsidian page, with an example if you have no notes), Clock and Performance.
+- A companion lives on your desktop. You can turn it off. It can also be built from a photo of your pet, by copying ready-made texts into the image AI of your choice. Import one as a `.zip`, or export yours to share it.
 - Other programs can make it speak: `Wonderpane.exe --message "Build finished"`.
 - **Open my AI**: double-click the companion to open the website, application or terminal agent you chose.
 - Optional connected AI (your own key, or a model running on your PC) for short questions. Off by default.
-- If you use **Obsidian**, turn the option on (Settings, **My data**, with **Show all settings** ticked) to get two more pages: your notes as a graph, and your ongoing projects.
+- If you use **Obsidian**, turn the option on (Settings, **My data**; tick **Show all settings** to choose your vault) to get two more pages: your notes as a graph, and your ongoing projects.
 - English and French. °C or °F. Screens are recognised by name, and the layout keeps clear of the taskbar.
 
 ## Install
-Windows 10 or 11, 64-bit. On the [download page](https://github.com/wonderpane/wonderpane/releases/latest), choose one:
+Windows 10 (version 1607 or later) or 11, 64-bit. On the [download page](https://github.com/wonderpane/wonderpane/releases/latest), choose one:
 
 - **`Wonderpane-…-setup.exe`** (simplest): double-click, confirm. It installs for your account only, in `%LOCALAPPDATA%\Programs\Wonderpane`, without administrator rights, with a Start menu shortcut. Running a newer setup updates that copy and keeps your settings.
 - **`Wonderpane-…-windows-x64.zip`** (nothing to install): unzip, put the `Wonderpane` folder somewhere it can stay (Documents, for example), keep it whole and run the program in it.
@@ -49,13 +51,16 @@ After an update (built-in, setup or zip), a notification near the clock says so 
 To remove it: Settings, **Remove everything…**. If you used the setup, that uninstalls it, as does **Installed apps** in Windows Settings; files you added to its folder stay. If you used the zip, then delete the folder. Moved from the zip to the setup? Just delete the old folder.
 
 ## What it costs your PC
-Measured on 30 December 2026 on one PC (AMD Ryzen 7 3800X, NVIDIA RTX 2080), three screens all uncovered, showing Music, Clock and Performance. Median of three 2-minute runs; indicative only.
+Measured on 2 January 2027 on one PC (AMD Ryzen 7 3800X, NVIDIA RTX 2080), three screens all uncovered, showing Music, Clock and Performance, with the companion, on a test build of 0.9.0. Runs of 40 seconds; indicative only.
 
 | | Wonderpane |
 |---|---|
-| Processor, share of **one** core | 2.4 % |
-| Private memory | 192 MB |
-| Graphics card (3D engine) | 0.2 % |
+| Processor, share of **one** core: Calm | 1.6 to 2.7 % |
+| Balanced | 3.0 % |
+| Lively | 2.9 % |
+| Balanced, in the rain | 3.4 % |
+| Private memory | 201 to 222 MB |
+| Graphics card (3D engine) | below 0.1 % |
 | Download | about 37 MB |
 
 Screens covered by a window are not drawn, and a game in exclusive full screen stops its screen and slows or stops the others. On battery, in energy saver, over Remote Desktop or with Windows animations off, the picture is updated only every two seconds. On modest PCs, the **Calm** ambiance is chosen at first launch (Settings, **Appearance**: Calm, Balanced or Lively).
@@ -107,15 +112,17 @@ Chaque écran affiche sa page, ou en alterne plusieurs.
 
 ## Et aussi
 - Six thèmes : Steampunk, Bokeh & rosée, Astrolabe céleste, Cortex & synapses, Encre & feuille d'or, Topographie nocturne. D'autres s'importent en `.zip` d'images ; une image de votre bureau (données d'exemple) peut être exportée.
-- Un compagnon vit sur le bureau. Vous pouvez l'éteindre. Il peut aussi être fabriqué à partir d'une photo de votre animal, en copiant des textes dans l'IA d'images de votre choix.
+- La page Performances montre ce que vous choisissez : disques (avec un nom court), trois cadrans, réseau, mémoire. Automatique si vous ne changez rien.
+- Une page par écran en un clic : **Trois écrans** (réglages, **Mes écrans**) installe Cerveau (une page Obsidian, avec un exemple si vous n'avez pas de notes), Horloge et Performances.
+- Un compagnon vit sur le bureau. Vous pouvez l'éteindre. Il peut aussi être fabriqué à partir d'une photo de votre animal, en copiant des textes dans l'IA d'images de votre choix. Un compagnon s'importe en `.zip` ; le vôtre s'exporte pour le partager.
 - D'autres programmes peuvent le faire parler : `Wonderpane.exe --message "Compilation terminée"`.
 - **Ouvrir mon IA** : un double-clic sur le compagnon ouvre le site, l'application ou l'agent en terminal choisi.
 - IA connectée en option (votre clé, ou un modèle sur votre PC) pour de courtes questions. Éteinte par défaut.
-- Avec **Obsidian** (option : réglages, **Mes données**, « **Tous les réglages** » coché), deux pages de plus : vos notes en graphe et vos projets en cours.
+- Avec **Obsidian** (option : réglages, **Mes données** ; cochez « **Tous les réglages** » pour choisir votre coffre), deux pages de plus : vos notes en graphe et vos projets en cours.
 - Français et anglais. °C ou °F. Les écrans sont reconnus par leur nom et la mise en page évite la barre des tâches.
 
 ## Installer
-Windows 10 ou 11, 64 bits. Sur la [page de téléchargement](https://github.com/wonderpane/wonderpane/releases/latest), au choix :
+Windows 10 (1607 ou plus) ou 11, 64 bits. Sur la [page de téléchargement](https://github.com/wonderpane/wonderpane/releases/latest), au choix :
 
 - **`Wonderpane-…-setup.exe`** (le plus simple) : double-cliquez, confirmez. Il s'installe pour votre compte seulement, dans `%LOCALAPPDATA%\Programs\Wonderpane`, sans droits d'administrateur, avec un raccourci dans le menu Démarrer. Lancer un setup plus récent met cette copie à niveau et garde vos réglages.
 - **`Wonderpane-…-windows-x64.zip`** (rien à installer) : décompressez, rangez le dossier `Wonderpane` à un endroit où il restera (Documents, par exemple), gardez-le entier et lancez le programme qu'il contient.
@@ -136,13 +143,16 @@ Après une mise à jour (intégrée, setup ou zip), une notification près de l'
 Pour l'enlever : réglages, **Tout retirer…**. Avec le setup, cela le désinstalle, tout comme **Applications installées** dans les Paramètres de Windows ; les fichiers ajoutés à son dossier restent. Avec le zip, supprimez ensuite le dossier. Passé du zip au setup ? Supprimez seulement l'ancien dossier.
 
 ## Consommation
-Mesuré le 30 décembre 2026 sur un seul PC (AMD Ryzen 7 3800X, NVIDIA RTX 2080), trois écrans dégagés, avec Musique, Horloge et Performances. Médiane de trois essais de 2 minutes ; chiffres indicatifs.
+Mesuré le 2 janvier 2027 sur un seul PC (AMD Ryzen 7 3800X, NVIDIA RTX 2080), trois écrans dégagés, avec Musique, Horloge et Performances et le compagnon, sur une version d'essai de la 0.9.0. Mesures de 40 secondes ; chiffres indicatifs.
 
 | | Wonderpane |
 |---|---|
-| Processeur, part d'**un** cœur | 2,4 % |
-| Mémoire privée | 192 Mo |
-| Carte graphique (moteur 3D) | 0,2 % |
+| Processeur, part d'**un** cœur : Calme | 1,6 à 2,7 % |
+| Équilibré | 3,0 % |
+| Spectacle | 2,9 % |
+| Équilibré, sous la pluie | 3,4 % |
+| Mémoire privée | 201 à 222 Mo |
+| Carte graphique (moteur 3D) | moins de 0,1 % |
 | Téléchargement | environ 37 Mo |
 
 Les écrans couverts par une fenêtre ne sont pas dessinés ; un jeu en plein écran exclusif arrête son écran et ralentit ou arrête les autres. Sur batterie, en économie d'énergie, en bureau à distance ou avec les animations de Windows éteintes, l'image n'est mise à jour que toutes les deux secondes. Sur un PC modeste, l'ambiance **Calme** est choisie au premier lancement (réglages, **Apparence** : Calme, Équilibré ou Spectacle).

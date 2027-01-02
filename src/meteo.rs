@@ -171,7 +171,7 @@ pub fn activer(oui: bool) {
     if let Some(f) = FIL.get() {
         f.unpark();
     } else if oui {
-        let h = std::thread::spawn(|| {
+        let h = crate::commun::fil("météo", || {
             let Ok(mut http) = crate::http::Http::new() else { return };
             // Échéance de la prochaine lecture (soustraire à l'horloge échoue juste après l'allumage du PC).
             let mut prochaine = Instant::now();
@@ -221,6 +221,14 @@ mod tests {
         assert_eq!(lu, Temps { code: 61, nuages: 0.75, jour: true });
         let j = br#"{"current":{"weather_code":3,"temperature_2m":4.5},"daily":{"temperature_2m_max":[8.0],"temperature_2m_min":[1.0]}}"#;
         assert_eq!(interpreter_jour(j), Some(Jour { code: 3, temperature: 4.5, min: 1.0, max: 8.0 }));
+    }
+}
+
+/// Un temps choisi, pour mesurer un effet seul.
+#[cfg(test)]
+pub fn fixer(code: u32, nuages: f32) {
+    if let Ok(mut e) = ETAT.lock() {
+        *e = Some((Temps { code, nuages, jour: false }, Instant::now()));
     }
 }
 

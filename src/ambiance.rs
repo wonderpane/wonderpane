@@ -17,7 +17,7 @@ pub fn appliquer(c: &mut Config, ambiance: usize) {
     // Images par seconde du Cerveau, animation du Suivi, période de mesure de Performances, disque de Musique.
     let (fps, suivi, mesures, disque) = match ambiance {
         CALME => (0, 0, 3, 0),
-        SPECTACLE => (2, 2, 0, TOURNE),
+        SPECTACLE => (2, 2, 1, TOURNE),
         _ => (1, 1, 1, TOURNE),
     };
     for e in c.ecrans.iter_mut() {

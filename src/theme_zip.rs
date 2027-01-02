@@ -1,6 +1,6 @@
-// Import d'un thème en .zip : seulement des images et un theme.toml, à la racine ou dans un seul dossier.
+// Import et export d'un thème en .zip : seulement des images et un theme.toml, à la racine ou dans un seul dossier.
 // Tout est vérifié en mémoire avant la première écriture, et un thème ne contient jamais de code.
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use windows::Win32::Graphics::Imaging::WICDecodeMetadataCacheOnDemand;
@@ -10,11 +10,11 @@ use crate::langue::tr;
 use crate::themes;
 
 const MAX_ZIP: u64 = 60 << 20;
-const MAX_FICHIER: u64 = 15 << 20;
-const MAX_TOTAL: u64 = 60 << 20;
+pub const MAX_FICHIER: u64 = 15 << 20;
+pub const MAX_TOTAL: u64 = 60 << 20;
 const MAX_ENTREES: usize = 40;
 
-fn image_saine(o: &[u8]) -> bool {
+pub fn image_saine(o: &[u8]) -> bool {
     // La signature d'abord : un fichier qui n'est pas une image n'est pas confié à un décodeur.
     let signature = o.starts_with(b"\x89PNG\r\n\x1a\n") || o.starts_with(&[0xff, 0xd8, 0xff]) || (o.starts_with(b"RIFF") && o.get(8..12) == Some(b"WEBP"));
     let Some(f) = commun::wic().filter(|_| signature) else { return false };
@@ -41,17 +41,24 @@ pub fn entrees_annoncees(f: &mut (impl Read + Seek), taille: u64) -> std::io::Re
     Ok((ici == en_tout && !zip64).then_some(en_tout.into()))
 }
 
-/// Le nom du dossier d'un thème, tiré du nom du zip.
-fn identifiant(zip: &Path) -> String {
+/// Le nom d'un dossier, tiré du nom du zip ; `defaut` s'il n'en reste rien de sûr.
+pub fn identifiant(zip: &Path, defaut: &str) -> String {
     let tige = zip.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
     let n: String = tige.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(40).collect();
     let n = n.trim_matches('-');
-    if themes::nom_sur(n) { n.into() } else { "theme".into() }
+    if themes::nom_sur(n) { n.into() } else { defaut.into() }
 }
 
-/// Importe `zip` dans un nouveau dossier de `racine` et renvoie son nom. Rien n'est remplacé.
-/// COM doit être initialisé sur le fil appelant.
-pub fn importer(zip: &Path, racine: &Path) -> Result<String, String> {
+/// Lit les fichiers d'un zip venu d'ailleurs, à la racine ou dans un seul dossier, sans rien écrire.
+/// `fiche` : le fichier de description ; `limite` : la taille admise d'un nom, None s'il est refusé avec la phrase
+/// `interdit` ; `defaut` : ce qui cloche dans un fichier lu.
+pub fn contenu(
+    zip: &Path,
+    fiche: &str,
+    interdit: &str,
+    limite: &dyn Fn(&str) -> Option<u64>,
+    defaut: &dyn Fn(&str, &[u8]) -> Option<&'static str>,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
     let refus = |en: &str, fr: &str, quoi: &str| format!("{} {quoi}", tr(en, fr)).trim_end().to_string();
     let erreur = |e: &dyn std::fmt::Display| format!("{} {e}", tr("Unreadable file:", "Fichier illisible :"));
     let mut source = std::fs::File::open(zip).map_err(|e| erreur(&e))?;
@@ -92,26 +99,63 @@ pub fn importer(zip: &Path, racine: &Path) -> Result<String, String> {
         if dossier_commun.get_or_insert_with(|| dossier.into()) != dossier {
             return Err(refus("All files must be in the same folder:", "Tous les fichiers doivent être dans le même dossier :", &chemin));
         }
-        let nom = if nom.eq_ignore_ascii_case("theme.toml") { "theme.toml".to_string() } else { nom.to_string() };
-        if nom != "theme.toml" && !themes::est_image(&nom) {
-            return Err(refus("Only images and theme.toml are allowed:", "Seules les images et theme.toml sont admis :", &chemin));
-        }
+        let nom = if nom.eq_ignore_ascii_case(fiche) { fiche.to_string() } else { nom.to_string() };
+        let Some(admis) = limite(&nom) else {
+            return Err(refus(interdit, interdit, &chemin));
+        };
         if fichiers.iter().any(|(n, _)| n.to_lowercase() == nom.to_lowercase()) {
             return Err(refus("Duplicate file:", "Fichier en double :", &chemin));
         }
         // La taille annoncée dans le zip peut mentir : on compte ce qui sort vraiment.
-        let limite = if nom == "theme.toml" { themes::MAX_TOML } else { MAX_FICHIER }.min(MAX_TOTAL - total);
+        let admis = admis.min(MAX_TOTAL - total);
         let mut octets = Vec::new();
-        e.take(limite + 1).read_to_end(&mut octets).map_err(|e| erreur(&e))?;
+        e.take(admis + 1).read_to_end(&mut octets).map_err(|e| erreur(&e))?;
         total += octets.len() as u64;
-        if octets.len() as u64 > limite {
+        if octets.len() as u64 > admis {
             return Err(refus("File too large:", "Fichier trop gros :", &chemin));
         }
-        if nom != "theme.toml" && !image_saine(&octets) {
-            return Err(refus("Not a usable image:", "Image refusée :", &chemin));
+        if let Some(pourquoi) = defaut(&nom, &octets) {
+            return Err(refus(pourquoi, pourquoi, &chemin));
         }
         fichiers.push((nom, octets));
     }
+
+    Ok(fichiers)
+}
+
+/// Écrit les fichiers vérifiés dans un nouveau dossier de `racine` et renvoie son nom, None s'il n'a pas pu être
+/// créé. Rien n'est remplacé.
+pub fn ecrire(mut fichiers: Vec<(String, Vec<u8>)>, racine: &Path, base: &str, fiche: &str, reserve: &dyn Fn(&str) -> bool) -> std::io::Result<Option<String>> {
+    std::fs::create_dir_all(racine)?;
+    let Some(id) = (1..100)
+        .map(|k| if k == 1 { base.to_string() } else { format!("{base}-{k}") })
+        .find(|id| !reserve(id) && std::fs::create_dir(racine.join(id)).is_ok())
+    else {
+        return Ok(None);
+    };
+    // La description en dernier : un import interrompu laisse un dossier ignoré.
+    fichiers.sort_by_key(|(n, _)| n == fiche);
+    let dossier = racine.join(&id);
+    if let Err(e) = fichiers.iter().try_for_each(|(nom, octets)| std::fs::write(dossier.join(nom), octets)) {
+        // Créé à l'instant par `create_dir`, donc rien qui existait avant : on ne le laisse pas à moitié écrit.
+        let _ = std::fs::remove_dir_all(&dossier);
+        return Err(e);
+    }
+    Ok(Some(id))
+}
+
+/// Importe `zip` dans un nouveau dossier de `racine` et renvoie son nom. Rien n'est remplacé.
+/// COM doit être initialisé sur le fil appelant.
+pub fn importer(zip: &Path, racine: &Path) -> Result<String, String> {
+    let refus = |en: &str, fr: &str, quoi: &str| format!("{} {quoi}", tr(en, fr)).trim_end().to_string();
+    let erreur = |e: &dyn std::fmt::Display| format!("{} {e}", tr("Unreadable file:", "Fichier illisible :"));
+    let limite = |nom: &str| match nom {
+        "theme.toml" => Some(themes::MAX_TOML),
+        _ => themes::est_image(nom).then_some(MAX_FICHIER),
+    };
+    let image = |nom: &str, o: &[u8]| (nom != "theme.toml" && !image_saine(o)).then(|| tr("Not a usable image:", "Image refusée :"));
+    let interdit = tr("Only images and theme.toml are allowed:", "Seules les images et theme.toml sont admis :");
+    let fichiers = contenu(zip, "theme.toml", interdit, &limite, &image)?;
 
     let manque = || refus("theme.toml is missing.", "theme.toml est absent.", "");
     let toml = fichiers.iter().position(|(n, _)| n == "theme.toml").ok_or_else(manque)?;
@@ -124,19 +168,212 @@ pub fn importer(zip: &Path, racine: &Path) -> Result<String, String> {
         return Err(refus("Missing image:", "Image absente :", f));
     }
 
-    std::fs::create_dir_all(racine).map_err(|e| erreur(&e))?;
-    let base = identifiant(zip);
-    let id = (1..100)
-        .map(|k| if k == 1 { base.clone() } else { format!("{base}-{k}") })
-        .find(|id| !THEMES.iter().any(|t| t.0 == id) && std::fs::create_dir(racine.join(id)).is_ok())
-        .ok_or_else(|| refus("Cannot create the theme folder.", "Impossible de créer le dossier du thème.", ""))?;
-    // theme.toml en dernier : un import interrompu laisse un dossier ignoré.
-    fichiers.sort_by_key(|(n, _)| n == "theme.toml");
-    for (nom, octets) in &fichiers {
-        std::fs::write(racine.join(&id).join(nom), octets).map_err(|e| erreur(&e))?;
-    }
-    Ok(id)
+    ecrire(fichiers, racine, &identifiant(zip, "theme"), "theme.toml", &|id| THEMES.iter().any(|t| t.0 == id))
+        .map_err(|e| erreur(&e))?
+        .ok_or_else(|| refus("Cannot create the theme folder.", "Impossible de créer le dossier du thème.", ""))
 }
+
+/// L'image sans ses métadonnées (lieu, appareil, dates, commentaires, vignette), sans réencodage : seuls restent
+/// les blocs qui servent à l'afficher, et rien de ce qui suit la fin. None : structure inattendue ou tronquée.
+/// L'orientation EXIF s'en va avec le reste : le décodage du programme ne l'appliquait pas.
+pub fn sans_metadonnees(o: &[u8]) -> Option<Vec<u8>> {
+    if o.starts_with(&[0xff, 0xd8]) {
+        jpeg(o)
+    } else if o.starts_with(b"\x89PNG\r\n\x1a\n") {
+        png(o)
+    } else if o.starts_with(b"RIFF") && o.get(8..12) == Some(b"WEBP") {
+        webp(o)
+    } else {
+        None
+    }
+}
+
+fn jpeg(o: &[u8]) -> Option<Vec<u8>> {
+    let mut s = o[..2].to_vec();
+    let mut i = 2;
+    loop {
+        if *o.get(i)? != 0xff {
+            return None;
+        }
+        // Des 0xff de remplissage peuvent précéder le marqueur.
+        while *o.get(i + 1)? == 0xff {
+            i += 1;
+        }
+        let m = o[i + 1];
+        if m == 0xd9 {
+            s.extend([0xff, 0xd9]);
+            return Some(s);
+        }
+        // Tables, trames, balayages, commentaires et blocs d'application : tous annoncent leur longueur.
+        if !matches!(m, 0xc0..=0xcf | 0xda..=0xef | 0xfe) {
+            return None;
+        }
+        let n = usize::from(u16::from_be_bytes([*o.get(i + 2)?, *o.get(i + 3)?]));
+        let fin = i + 2 + n;
+        let bloc = o.get(i..fin).filter(|_| n >= 2)?;
+        // Des blocs d'application : JFIF, le profil de couleur et Adobe.
+        let garde = match m {
+            0xe0 | 0xee => true,
+            0xe2 => bloc[4..].starts_with(b"ICC_PROFILE\0"),
+            0xe1..=0xef | 0xfe => false,
+            _ => true,
+        };
+        if garde {
+            s.extend_from_slice(bloc);
+        }
+        i = fin;
+        // Après un balayage, les données compressées : jusqu'au prochain vrai marqueur.
+        if m == 0xda {
+            let n = o.get(i..)?.windows(2).position(|p| p[0] == 0xff && !matches!(p[1], 0x00 | 0xd0..=0xd7 | 0xff))?;
+            s.extend_from_slice(&o[i..i + n]);
+            i += n;
+        }
+    }
+}
+
+fn png(o: &[u8]) -> Option<Vec<u8>> {
+    const UTILES: [&[u8]; 19] = [
+        b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"gAMA", b"cHRM", b"sRGB", b"iCCP", b"sBIT", b"bKGD", b"pHYs", b"sPLT", b"hIST", b"cICP", b"mDCv", b"cLLi", b"acTL", b"fcTL",
+    ];
+    let mut s = o[..8].to_vec();
+    let mut i = 8;
+    loop {
+        let n = u32::from_be_bytes(o.get(i..i + 4)?.try_into().ok()?) as usize;
+        let bloc = o.get(i..i.checked_add(n)?.checked_add(12)?)?;
+        let genre = &bloc[4..8];
+        if i == 8 && genre != b"IHDR" {
+            return None;
+        }
+        if UTILES.contains(&genre) || genre == b"fdAT" {
+            s.extend_from_slice(bloc);
+        } else if !genre[0].is_ascii_lowercase() {
+            // Un bloc indispensable inconnu : on ne sait pas ce qu'il porte.
+            return None;
+        }
+        if genre == b"IEND" {
+            return Some(s);
+        }
+        i += bloc.len();
+    }
+}
+
+fn webp(o: &[u8]) -> Option<Vec<u8>> {
+    let taille = u32::from_le_bytes(o.get(4..8)?.try_into().ok()?) as usize;
+    let corps = o.get(12..taille.checked_add(8)?)?;
+    let corps = morceaux(corps)?;
+    let mut s = b"RIFF".to_vec();
+    s.extend((corps.len() as u32 + 4).to_le_bytes());
+    s.extend(b"WEBP");
+    s.extend(corps);
+    Some(s)
+}
+
+/// Les blocs d'un WebP qui servent à l'image ; ceux d'une image animée sont triés de même.
+fn morceaux(o: &[u8]) -> Option<Vec<u8>> {
+    let mut s = Vec::new();
+    let mut i = 0;
+    while i < o.len() {
+        let genre = o.get(i..i + 4)?;
+        let n = u32::from_le_bytes(o.get(i + 4..i + 8)?.try_into().ok()?) as usize;
+        let fin = (i + 8).checked_add(n)?;
+        let mut donnees = o.get(i + 8..fin)?.to_vec();
+        match genre {
+            b"VP8 " | b"VP8L" | b"ALPH" | b"ANIM" | b"ICCP" => {}
+            // Les drapeaux qui annonçaient les blocs EXIF (8) et XMP (4).
+            b"VP8X" => *donnees.first_mut()? &= !0x0c,
+            b"ANMF" => {
+                let images = morceaux(donnees.get(16..)?)?;
+                donnees.truncate(16);
+                donnees.extend(images);
+            }
+            _ => donnees.clear(),
+        }
+        if !donnees.is_empty() {
+            s.extend_from_slice(genre);
+            s.extend((donnees.len() as u32).to_le_bytes());
+            s.extend(&donnees);
+            // Un bloc de taille impaire est suivi d'un octet nul.
+            s.resize(s.len() + donnees.len() % 2, 0);
+        }
+        i = fin + n % 2;
+    }
+    Some(s)
+}
+
+/// Le message quand `sans_metadonnees` ne reconnaît pas une image.
+pub fn structure_inattendue() -> &'static str {
+    tr("unexpected picture structure: save it again with an image editor.", "structure d'image inattendue : enregistrez-la de nouveau avec un logiciel d'images.")
+}
+
+/// Écrit un .zip de ces fichiers, à la racine.
+pub fn zipper(fichiers: Vec<(String, Vec<u8>)>, sortie: &Path) -> Result<(), String> {
+    let erreur = |e: &dyn std::fmt::Display| format!("{} {e}", tr("Failed:", "Échec :"));
+    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (nom, octets) in fichiers {
+        z.start_file(nom, zip::write::SimpleFileOptions::default()).map_err(|e| erreur(&e))?;
+        z.write_all(&octets).map_err(|e| erreur(&e))?;
+    }
+    let octets = z.finish().map_err(|e| erreur(&e))?.into_inner();
+    if octets.len() as u64 > MAX_ZIP {
+        return Err(tr("Archive too large (60 MB at most).", "Archive trop grosse (60 Mo au plus).").into());
+    }
+    std::fs::write(sortie, octets).map_err(|e| erreur(&e))
+}
+
+/// Exporte le theme.toml d'un thème et ses images, rien d'autre, dans les limites de l'import.
+/// COM doit être initialisé sur le fil appelant.
+pub fn exporter(theme: &themes::Theme, sortie: &Path) -> Result<(), String> {
+    let dossier = theme.dossier.clone();
+    let lire = |nom: &str, max: u64| {
+        let mut o = Vec::new();
+        std::fs::File::open(dossier.join(nom))
+            .and_then(|f| f.take(max + 1).read_to_end(&mut o))
+            .map_err(|e| format!("{} {nom}{} {e}", tr("Unreadable file:", "Fichier illisible :"), tr(":", " :")))?;
+        if o.len() as u64 > max {
+            return Err(format!("{} {nom}", tr("File too large:", "Fichier trop gros :")));
+        }
+        Ok(o)
+    };
+    // La fiche telle qu'elle est sur le disque maintenant : ses images sont celles qui partent.
+    let fiche = lire("theme.toml", themes::MAX_TOML)?;
+    let texte = std::str::from_utf8(&fiche).map_err(|e| format!("theme.toml : {e}"))?;
+    let theme = themes::lire(texte, &theme.id, &theme.dossier, None).map_err(|e| format!("theme.toml : {e}"))?;
+    // Les noms annoncés d'abord : à la casse près, c'est leur orthographe qui doit rester.
+    let annoncees: Vec<&String> = theme.images_annoncees().collect();
+    let trouvees = themes::CLES[1..].iter().filter_map(|page| theme.image(page)?.file_name()?.to_str().map(String::from));
+    let mut noms: Vec<String> = Vec::new();
+    for nom in annoncees.iter().map(|n| n.to_string()).chain(trouvees) {
+        if !noms.iter().any(|n| n.to_lowercase() == nom.to_lowercase()) {
+            noms.push(nom);
+        }
+    }
+    if let Some(f) = annoncees.iter().find(|f| !noms.contains(f)) {
+        return Err(format!("{} {f}", tr("Duplicate file:", "Fichier en double :")));
+    }
+    if noms.is_empty() || noms.len() >= MAX_ENTREES {
+        return Err(tr("This theme has no image, or too many.", "Ce thème n'a aucune image, ou en a trop.").into());
+    }
+    let mut fichiers = vec![("theme.toml".to_string(), fiche)];
+    for nom in noms {
+        let octets = lire(&nom, MAX_FICHIER)?;
+        if !image_saine(&octets) {
+            return Err(format!("{} {nom}", tr("Not a usable image:", "Image refusée :")));
+        }
+        let octets = sans_metadonnees(&octets).ok_or_else(|| format!("{nom}{} {}", tr(":", " :"), structure_inattendue()))?;
+        fichiers.push((nom, octets));
+    }
+    if fichiers.iter().map(|f| f.1.len() as u64).sum::<u64>() > MAX_TOTAL {
+        return Err(tr("This theme weighs more than 60 MB.", "Ce thème pèse plus de 60 Mo.").into());
+    }
+    zipper(fichiers, sortie)
+}
+
+/// PNG 1×1, pour les essais.
+#[cfg(test)]
+pub const PNG_ESSAI: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120,
+    156, 99, 248, 207, 192, 240, 31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
 
 #[cfg(test)]
 mod tests {
@@ -145,11 +382,7 @@ mod tests {
     use std::path::PathBuf;
     use zip::write::SimpleFileOptions;
 
-    /// PNG 1×1.
-    const PNG: &[u8] = &[
-        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120,
-        156, 99, 248, 207, 192, 240, 31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
-    ];
+    use super::PNG_ESSAI as PNG;
     const TOML: &[u8] = b"format = 1\nid = \"essai.lagon\"\nnom = \"Essai\"\n[images]\nciel = \"ciel.png\"\n";
 
     /// Un dossier temporaire neuf, retiré à la fin de l'essai.
@@ -192,6 +425,63 @@ mod tests {
         }
         z.finish().unwrap();
         (importer(&zip, &d.join("themes")), d)
+    }
+
+    fn jpeg(blocs: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut o = vec![0xff, 0xd8];
+        for (m, d) in blocs {
+            o.extend([0xff, *m]);
+            o.extend((d.len() as u16 + 2).to_be_bytes());
+            o.extend_from_slice(d);
+        }
+        // Données compressées, avec un 0xff échappé et un marqueur de reprise, puis la fin.
+        o.extend([0x12, 0xff, 0x00, 0xff, 0xd0, 0x34, 0xff, 0xd9]);
+        o
+    }
+
+    fn png(blocs: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut o = PNG[..33].to_vec();
+        for (genre, d) in blocs {
+            o.extend((d.len() as u32).to_be_bytes());
+            let corps = [&genre[..], d].concat();
+            o.extend(&corps);
+            o.extend(crc(&corps).to_be_bytes());
+        }
+        o.extend(&PNG[33..]);
+        o
+    }
+
+    fn webp(drapeaux: u8, blocs: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut corps = b"WEBP".to_vec();
+        let vp8x = [drapeaux, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        for (genre, d) in [(b"VP8X", &vp8x[..])].iter().chain(blocs) {
+            corps.extend(*genre);
+            corps.extend((d.len() as u32).to_le_bytes());
+            corps.extend_from_slice(d);
+            corps.resize(corps.len() + d.len() % 2, 0);
+        }
+        [&b"RIFF"[..], &(corps.len() as u32).to_le_bytes(), &corps].concat()
+    }
+
+    #[test]
+    fn les_metadonnees_sont_retirees() {
+        const GPS: &[u8] = b"Exif\0\0GPS 48.85 2.35";
+        let icc: &[u8] = b"ICC_PROFILE\0profil";
+        let propre = jpeg(&[(0xe0, b"JFIF\0"), (0xe2, icc), (0xee, b"Adobe"), (0xdb, b"table"), (0xda, b"balayage")]);
+        let sale = jpeg(&[(0xe0, b"JFIF\0"), (0xe1, GPS), (0xe2, icc), (0xe2, b"MPF\0GPS"), (0xed, GPS), (0xee, b"Adobe"), (0xfe, GPS), (0xdb, b"table"), (0xda, b"balayage")]);
+        let webp_propre = webp(0x10, &[(b"VP8 ", b"image")]);
+        let webp_sale = webp(0x1c, &[(b"VP8 ", b"image"), (b"EXIF", GPS), (b"XMP ", GPS)]);
+        let png_sale = png(&[(b"eXIf", GPS), (b"tEXt", GPS), (b"zTXt", GPS), (b"iTXt", GPS), (b"tIME", GPS)]);
+        for (sale, propre) in [(sale, propre), (png_sale, PNG.to_vec()), (webp_sale, webp_propre)] {
+            assert!(sale.windows(3).any(|s| s == b"GPS"));
+            assert_eq!(sans_metadonnees(&sale).as_ref(), Some(&propre));
+            // Sans métadonnées, rien ne change ; ce qui suit la fin s'en va.
+            assert_eq!(sans_metadonnees(&propre).as_ref(), Some(&propre));
+            assert_eq!(sans_metadonnees(&[&propre[..], GPS].concat()).as_ref(), Some(&propre));
+            for n in 0..sale.len() {
+                assert_eq!(sans_metadonnees(&sale[..n]), None, "tronqué à {n}");
+            }
+        }
     }
 
     #[test]

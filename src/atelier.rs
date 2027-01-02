@@ -179,7 +179,7 @@ pub fn activer(oui: bool) {
     if let Some(f) = FIL.get() {
         f.unpark();
     } else if oui {
-        let h = std::thread::spawn(|| loop {
+        let h = crate::commun::fil("atelier", || loop {
             if !ACTIF.load(Ordering::SeqCst) {
                 std::thread::park();
                 continue;
@@ -217,6 +217,10 @@ const OR: u32 = 0xecd7a4;
 const LAITON: u32 = 0xb8965c;
 const CUIVRE: u32 = 0xa9663f;
 const ACIER: u32 = 0x8b95a6;
+
+/// L'établi et le panneau d'un thème sans `[zones]` : gauche, haut, droite, bas sur la planche.
+pub const ETABLI: [f32; 4] = [110.0, 70.0, 1720.0, 1350.0];
+pub const PANNEAU: [f32; 4] = [1790.0, 70.0, 2466.0, 1350.0];
 
 pub struct Cible {
     rt: ID2D1RenderTarget,
@@ -350,13 +354,14 @@ impl Cible {
         if let Some(f) = &self.fond {
             commun::decor_cadre(&self.rt, f);
         }
+        crate::effets::fond(&self.rt, &self.solide, s.width, s.height, 5.0);
         let (k, dx, dy) = commun::cadrage(s.width, s.height);
         let base = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: dx, M32: dy };
         self.rt.SetTransform(&base);
         // Les deux zones du décor, en unités de la planche. Tout y est posé à taille réelle.
         let cales = self.fond.as_ref().and_then(|_| crate::commun::courant().atelier);
         let planche = |c: [f32; 4]| [c[0] * 2576.0, c[1] * 1449.0, c[2] * 2576.0, c[3] * 1449.0];
-        let (etabli, cadre) = cales.map_or(([110.0, 70.0, 1720.0, 1350.0], [1790.0, 70.0, 2466.0, 1350.0]), |(e, p)| (planche(e), planche(p)));
+        let (etabli, cadre) = cales.map_or((ETABLI, PANNEAU), |(e, p)| (planche(e), planche(p)));
         if cales.is_some() {
             crate::controle::cadre(&self.rt, etabli);
             crate::controle::cadre(&self.rt, cadre);

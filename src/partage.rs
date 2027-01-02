@@ -1,4 +1,4 @@
-// « Partager mon bureau » et « Importer un thème ».
+// « Partager mon bureau », importer et exporter un thème ou un compagnon.
 // Le partage ne copie pas l'écran : chaque page est redessinée par `--apercu` avec des données d'exemple, et noms
 // masqués. Aucun nom, titre de note, rendez-vous ni montant réel ne peut donc s'y trouver. Rien n'est envoyé.
 use std::path::{Path, PathBuf};
@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use windows::core::{w, Error, Result, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{E_FAIL, HWND, RECT};
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
-use windows::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OPENFILENAMEW};
+use windows::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OPENFILENAMEW};
 use windows::Win32::UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath, KF_FLAG_CREATE};
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK};
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO};
 
+use crate::compagnons;
 use crate::config::{self, AUCUNE, HORLOGE, PAGES};
 use crate::langue::{anglais, tr};
 use crate::themes;
@@ -97,7 +98,7 @@ fn message(texte: &str, icone: windows::Win32::UI::WindowsAndMessaging::MESSAGEB
 pub fn partager() {
     let vues = crate::vues();
     let theme = crate::config().theme;
-    std::thread::spawn(move || {
+    crate::commun::fil("partage", move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -109,9 +110,20 @@ pub fn partager() {
     });
 }
 
-/// Bouton « Importer un thème » : vrai si un thème a été ajouté.
-pub fn importer_theme(parent: HWND) -> bool {
-    let filtre: Vec<u16> = "Zip (*.zip)\0*.zip\0\0".encode_utf16().collect();
+/// La fenêtre de Windows qui choisit un .zip : à ouvrir, ou (`enregistrer`) à écrire, avec sa question avant
+/// de remplacer un fichier. None : on renonce.
+fn choisir_zip(parent: HWND, enregistrer: bool) -> Option<PathBuf> {
+    choisir(parent, "Zip (*.zip)\0*.zip\0\0", w!("zip"), enregistrer)
+}
+
+/// La même fenêtre pour une image.
+pub fn choisir_image(parent: HWND) -> Option<PathBuf> {
+    let filtre = format!("{} (*.jpeg, *.jpg, *.png, *.webp)\0*.jpeg;*.jpg;*.png;*.webp\0\0", tr("Pictures", "Images"));
+    choisir(parent, &filtre, PCWSTR::null(), false)
+}
+
+fn choisir(parent: HWND, filtre: &str, extension: PCWSTR, enregistrer: bool) -> Option<PathBuf> {
+    let filtre: Vec<u16> = filtre.encode_utf16().collect();
     let mut chemin = [0u16; 520];
     let mut o = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -119,15 +131,67 @@ pub fn importer_theme(parent: HWND) -> bool {
         lpstrFilter: PCWSTR(filtre.as_ptr()),
         lpstrFile: PWSTR(chemin.as_mut_ptr()),
         nMaxFile: chemin.len() as u32,
-        lpstrDefExt: w!("zip"),
-        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+        lpstrDefExt: extension,
+        Flags: OFN_NOCHANGEDIR | if enregistrer { OFN_OVERWRITEPROMPT } else { OFN_FILEMUSTEXIST },
         ..Default::default()
     };
-    if !unsafe { GetOpenFileNameW(&mut o) }.as_bool() {
-        return false;
+    if !unsafe { if enregistrer { GetSaveFileNameW(&mut o) } else { GetOpenFileNameW(&mut o) } }.as_bool() {
+        return None;
     }
     let n = chemin.iter().position(|&c| c == 0).unwrap_or(0);
-    let zip = PathBuf::from(String::from_utf16_lossy(&chemin[..n]));
+    Some(PathBuf::from(String::from_utf16_lossy(&chemin[..n])))
+}
+
+pub fn oui(parent: HWND, texte: &str) -> bool {
+    unsafe { MessageBoxW(Some(parent), &HSTRING::from(texte), crate::nom::TITRE, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES }
+}
+
+/// Un choix ou un retrait de compagnon qui a échoué se dit.
+pub fn signaler(resultat: std::result::Result<(), String>) {
+    if let Err(e) = resultat {
+        message(&e, MB_ICONERROR);
+    }
+}
+
+/// Bouton « Importer… » d'un compagnon : vrai s'il a été ajouté. Il ne se montre que si on le demande.
+pub fn importer_compagnon(parent: HWND) -> bool {
+    let Some(zip) = choisir_zip(parent, false) else { return false };
+    let resultat = compagnons::racine().ok_or_else(|| tr("No data folder.", "Aucun dossier de données.").to_string()).and_then(|r| compagnons::importer(&zip, &r));
+    match resultat {
+        Ok(id) => {
+            if oui(parent, tr("Companion added. Show it now?", "Compagnon ajouté. Le montrer maintenant ?")) {
+                signaler(compagnons::choisir(Some(&id)));
+                crate::chat::recharger();
+            }
+            true
+        }
+        Err(e) => {
+            message(&format!("{}\n{e}", tr("This companion was not imported.", "Ce compagnon n'a pas été importé.")), MB_ICONERROR);
+            false
+        }
+    }
+}
+
+pub fn retirer_compagnon(parent: HWND) -> bool {
+    let question = tr("Remove this companion? Its folder is set aside, not deleted.", "Retirer ce compagnon ? Son dossier est mis de côté, pas effacé.");
+    if !oui(parent, question) {
+        return false;
+    }
+    signaler(compagnons::retirer_choisi());
+    true
+}
+
+pub fn exporter_compagnon(parent: HWND) {
+    let Some(zip) = choisir_zip(parent, true) else { return };
+    match compagnons::exporter(&compagnons::animaux(), &zip) {
+        Ok(()) => message(&format!("{}\n{}", tr("Pet saved (nothing sent):", "Animal enregistré (rien n'est envoyé) :"), zip.display()), MB_ICONINFORMATION),
+        Err(e) => message(&format!("{}\n{e}", tr("Your pet could not be exported.", "Votre animal n'a pas pu être exporté.")), MB_ICONERROR),
+    }
+}
+
+/// Bouton « Importer un thème » : vrai si un thème a été ajouté.
+pub fn importer_theme(parent: HWND) -> bool {
+    let Some(zip) = choisir_zip(parent, false) else { return false };
     let resultat = themes::dossier_perso()
         .ok_or_else(|| tr("No data folder.", "Aucun dossier de données.").to_string())
         .and_then(|racine| crate::theme_zip::importer(&zip, &racine));
@@ -146,4 +210,18 @@ pub fn importer_theme(parent: HWND) -> bool {
             false
         }
     }
+}
+
+/// Bouton « Exporter ce thème (.zip) ». L'écriture se fait dans un fil à part : les images pèsent lourd.
+pub fn exporter_theme(parent: HWND, rang: usize) {
+    let Some(zip) = choisir_zip(parent, true) else { return };
+    crate::commun::fil("partage", move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        match crate::theme_zip::exporter(themes::theme(rang), &zip) {
+            Ok(()) => message(&format!("{}\n{}", tr("Theme saved (nothing sent):", "Thème enregistré (rien n'est envoyé) :"), zip.display()), MB_ICONINFORMATION),
+            Err(e) => message(&format!("{}\n{e}", tr("This theme could not be exported.", "Ce thème n'a pas pu être exporté.")), MB_ICONERROR),
+        }
+    });
 }

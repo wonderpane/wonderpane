@@ -1,5 +1,5 @@
-// `--apercu <page> <thème> <largeur> <hauteur> <fichier.png> [--cas portable|bureau|complet|station|minimal]
-// [--sombre] [--nombre N] [--coffre <dossier>]` : une page dessinée hors écran avec des données d'exemple. Aucune fenêtre, aucun réseau, rien n'est lu ni écrit dans le profil réel.
+// `--apercu <page> <thème> <largeur> <hauteur> <fichier.png> [--cas portable|bureau|complet|station|minimal|choisi]
+// [--meteo 1-6 (soleil, nuages, brume, pluie, neige, orage)] [--sombre] [--nombre N] [--coffre <dossier>]` : une page dessinée hors écran avec des données d'exemple. Aucune fenêtre, aucun réseau, rien n'est lu ni écrit dans le profil réel.
 // `page` : cerveau, suivi, performances, actions, ciel, musique, atelier, horloge (les deux premières pages
 // absentes de la version publique le sont aussi ici). `thème` : nom de dossier ou rang.
 use std::rc::Rc;
@@ -48,6 +48,10 @@ pub unsafe fn lancer(args: &[String]) -> Result<()> {
         // `--offre` : une version fictive à proposer, en mémoire seulement (version publique).
         if args.iter().any(|a| a == "--offre") {
             crate::maj::exemple();
+        }
+        // `--createur` : « Apparence » ouvert sur « Créer un thème ».
+        if args.iter().any(|a| a == "--createur") {
+            crate::fenetre::voir_createur();
         }
         // `--animal` : « Mon compagnon » ouvert sur « Mon animal ».
         if args.iter().any(|a| a == "--animal") {
@@ -109,9 +113,12 @@ unsafe fn dessiner(factory: &ID2D1Factory, page: u8, theme: usize, w: u32, h: u3
     // Le profil de PC simulé. « minimal » : ni ville, ni musique, ni mesure facultative.
     let cas = args.iter().position(|a| a == "--cas").and_then(|i| args.get(i + 1)).map_or("complet", String::as_str);
     if !crate::perfs::CAS.contains(&cas) {
-        return Err(refus("--cas : portable, bureau, complet, station ou minimal"));
+        return Err(refus("--cas : portable, bureau, complet, station, minimal ou choisi"));
     }
     let minimal = cas == "minimal";
+    if let Some(essai) = args.iter().position(|a| a == "--meteo").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()) {
+        crate::effets::regler(true, 1, essai);
+    }
     // Le nombre d'éléments d'exemple (Atelier, Actions) ; 0 : le jeu habituel.
     let nombre: usize = args.iter().position(|a| a == "--nombre").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(0);
     if minimal {
@@ -122,7 +129,7 @@ unsafe fn dessiner(factory: &ID2D1Factory, page: u8, theme: usize, w: u32, h: u3
     let perdu = match page {
         CERVEAU => {
             let mut c = cerveau::Cfg::DEFAULT;
-            cerveau::apply_style_preset(&mut c, crate::themes::theme(theme).style);
+            cerveau::suivre_theme(&mut c, crate::themes::theme(theme));
             // `--coffre` : un coffre d'essai, lu comme le programme le fait (graphe d'exemple s'il est trop petit).
             let coffre = args.iter().position(|a| a == "--coffre").and_then(|i| args.get(i + 1));
             let texte = coffre.and_then(|d| crate::creation::graph_text(std::path::Path::new(d))).unwrap_or_else(|| crate::DATA.to_string());
@@ -141,6 +148,7 @@ unsafe fn dessiner(factory: &ID2D1Factory, page: u8, theme: usize, w: u32, h: u3
             crate::perfs::donnees_fictives(cas);
             let mut c = crate::perfs::Cible::creer(factory, hwnd, w, h)?;
             c.sombre = args.iter().any(|a| a == "--sombre");
+            c.choix = crate::perfs::choix_essai(cas);
             // Les aiguilles montent en quelques images : attendre qu'elles soient posées.
             for _ in 0..if cfg!(test) { 1 } else { 60 } {
                 c.dessiner(true, 1.0);

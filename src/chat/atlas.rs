@@ -1,6 +1,35 @@
 // Images du chat : lecture du fichier « CATA » (8 lignes de 8 poses, BGRA prémultiplié) et mise à l'échelle.
 
 const COTE_MAX: i32 = 1024;
+/// Le plus gros atlas accepté d'ailleurs (le chat livré fait 4,6 Mo).
+pub const MAX_ATLAS: u64 = 12 << 20;
+
+/// Un atlas venu d'ailleurs, plus strict que `charger` : exactement 64 poses de 600 × 570 au plus, contenues dans le
+/// fichier, ancres près de l'image. La somme des poses tient dans le fichier : 64 poses ne peuvent pas partager les
+/// mêmes octets pour réclamer 64 fois leur mémoire.
+pub fn sain(b: &[u8]) -> bool {
+    if b.len() as u64 > MAX_ATLAS || b.get(..8) != Some(&b"CATA\x40\0\0\0"[..]) {
+        return false;
+    }
+    let mut total = 0;
+    (0..64).all(|n| {
+        let Some(e) = b.get(8 + n * 16..24 + n * 16) else { return false };
+        let mot = |i: usize| [e[i], e[i + 1], e[i + 2], e[i + 3]];
+        let demi = |i: usize| usize::from(u16::from_le_bytes([e[i], e[i + 1]]));
+        let (off, l, h) = (u32::from_le_bytes(mot(0)) as usize, demi(4), demi(6));
+        let (ax, ay) = (f32::from_le_bytes(mot(8)), f32::from_le_bytes(mot(12)));
+        if !(1..=600).contains(&l) || !(1..=570).contains(&h) {
+            return false;
+        }
+        total += l * h * 4;
+        // NaN et l'infini ne sont dans aucun intervalle.
+        off >= 8 + 64 * 16
+            && off.checked_add(l * h * 4).is_some_and(|fin| fin <= b.len())
+            && total <= b.len()
+            && (-100.0..=(l + 100) as f32).contains(&ax)
+            && (-100.0..=(h + 100) as f32).contains(&ay)
+    })
+}
 
 pub struct Pose {
     pub ox: i32,
@@ -89,12 +118,25 @@ impl Atlas {
         }
     }
 
+    /// `w` à 256 : la seule pose de l'image, sur un fond vide.
     fn ajouter(&self, dst: &mut [u32], (n, sens): (usize, i32), w: u32) {
         let f = &self.poses[n];
         let (cw, ch) = (self.largeur(), self.hauteur());
         for y in 0..f.h {
             let dy = f.oy + y - self.haut;
             if dy < 0 || dy >= ch {
+                continue;
+            }
+            // Seule dans l'image : recopiée par lignes. Le cadre de l'atlas contient toutes les poses.
+            let g = if sens > 0 { self.demi + f.ox } else { self.demi - f.ox - f.w };
+            if w == 256 && g >= 0 && g + f.w <= cw {
+                let source = &f.px[(y * f.w) as usize..((y + 1) * f.w) as usize];
+                let cible = &mut dst[(dy * cw + g) as usize..(dy * cw + g + f.w) as usize];
+                if sens > 0 {
+                    cible.copy_from_slice(source);
+                } else {
+                    cible.iter_mut().zip(source.iter().rev()).for_each(|(d, p)| *d = *p);
+                }
                 continue;
             }
             for x in 0..f.w {

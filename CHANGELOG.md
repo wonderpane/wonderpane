@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.0 (2027-01-02)
+- Import a companion: choose a .zip file someone gave you (Settings, My companion). Pictures only, never a program.
+- Share your own pet: “Export my pet” puts it in a file your friends can import.
+- Performance page, your way: choose the disks to show and give them a short name, pick the three dials, show or hide network and memory. Change nothing and it stays automatic.
+- “Three screens” in one click (Settings, My screens): Brain on the main screen, Clock and Performance on the others. It also works with one or two screens, and turns on the Obsidian option; without Obsidian notes, Brain shows an example.
+- The Obsidian option is easier to find: it is now visible in the simpler settings (My data).
+- Clouds, mist and sunlight are softer, and now pass behind the texts and dials.
+- Brain, Music, rain and snow ask less of your processor. The Lively ambiance is lighter too.
+- You can delete a theme you imported, or export it again (Settings, Appearance). A deleted theme goes to the Recycle Bin.
+- Fixed: the settings could close on their own with an imported theme that had no description and no author.
+- On Windows 10, version 1607 (2016) or later is needed.
+
 ## 0.8.0 (2026-12-31)
 - Three ambiances in one click: Calm, Balanced and Lively.
 - Simpler settings: untick “Show all settings” to keep only the essentials.

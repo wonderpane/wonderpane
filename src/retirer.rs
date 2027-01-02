@@ -18,7 +18,7 @@ pub const TEMOIN: &str = "demarrage.txt";
 /// Ce que le programme écrit dans son dossier. Le reste (fichiers ajoutés à la main) n'est pas touché.
 const FICHIERS: &[&str] = &[
     "reglages.ini", "reglages.ini.v1", "moniteurs.ini", "ia.ini", "agent.ini", "lieu.toml", "obsidian.toml", "nouveaute.txt", crate::nouveaute::VUE, "maj.json", "maj.tmp", "iss.tle", "debug.txt",
-    "images.csv", "redemarrage.txt", TEMOIN, "agent-example.txt", "exemple-agent.txt", "messages", "assistant", "chat", "themes",
+    "images.csv", "redemarrage.txt", TEMOIN, "agent-example.txt", "exemple-agent.txt", "messages", "assistant", "chat", "themes", "compagnons",
     "reglages.ini.avant-maj", "moniteurs.ini.avant-maj", "reglages.tmp", "ia.tmp", "agent.tmp", "lieu.tmp", "obsidian.tmp", "moniteurs.tmp", "version-vue.tmp",
 ];
 
@@ -162,12 +162,14 @@ mod tests {
     #[test]
     fn seulement_nos_fichiers() {
         let d = std::env::temp_dir().join(format!("retirer-é ü {}", std::process::id()));
-        std::fs::create_dir_all(d.join("themes")).unwrap();
+        for n in ["themes", "compagnons"] {
+            std::fs::create_dir_all(d.join(n)).unwrap();
+        }
         for n in ["reglages.ini", "perso.toml", "photo.jpg"] {
             std::fs::write(d.join(n), "x").unwrap();
         }
         let v = a_jeter(&d);
-        assert_eq!(v, [d.join("reglages.ini"), d.join("themes")]);
+        assert_eq!(v, [d.join("reglages.ini"), d.join("themes"), d.join("compagnons")]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

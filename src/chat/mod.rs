@@ -22,6 +22,7 @@ use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PR
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use atlas::Atlas;
+pub use atlas::{sain as atlas_sain, MAX_ATLAS};
 use comportement::{Chat, Entrees, Etat, Ordre};
 
 use crate::agent::{Clics, Geste};
@@ -102,6 +103,11 @@ fn fichier(tenue: bool) -> (PathBuf, bool) {
 static COSTUME: AtomicBool = AtomicBool::new(false);
 
 fn lire_images(tenue: bool) -> Option<Vec<u8>> {
+    // Un compagnon importé passe devant ; absent ou abîmé, on revient à celui d'origine.
+    if let Some(b) = crate::compagnons::images(&crate::commun::courant().chat, tenue) {
+        COSTUME.store(false, SeqCst);
+        return Some(b);
+    }
     let (chemin, costume) = fichier(tenue);
     let b = std::fs::read(chemin).ok()?;
     COSTUME.store(costume, SeqCst);
@@ -140,7 +146,7 @@ pub fn regler(c: &Config, principale: HWND) {
     MATERIEL.store(c.chat_materiel, SeqCst);
     ACTIF.store(c.chat, SeqCst);
     if c.chat && disponible() && !VIVANT.swap(true, SeqCst) {
-        std::thread::spawn(|| {
+        crate::commun::fil("chat", || {
             unsafe { boucle() };
             VIVANT.store(false, SeqCst);
         });
@@ -237,6 +243,9 @@ pub fn choisir_ecran(c: &mut Config, choix: usize) {
     }
 }
 
+/// Ce que montre l'image : pose, pose d'avant et son poids, effets de la tenue (et leur instant s'ils bougent).
+type Rendu = ((usize, i32), (usize, i32), u32, Option<(bool, bool, bool, f32)>);
+
 struct Fenetre {
     hwnd: HWND,
     dc: HDC,
@@ -248,7 +257,11 @@ struct Fenetre {
     atlas: Atlas,
     chat: Chat,
     place: (i32, i32),
+    /// La dernière image donnée à Windows ; None : à refaire.
+    rendu: Option<Rendu>,
     moniteur: HMONITOR,
+    /// Écran demandé (rang, empreinte), écrans branchés, et le rang trouvé : leurs noms ne sont relus que si cela change.
+    branches: ((usize, u64), Vec<(HMONITOR, RECT)>, Option<usize>),
     cadre: RECT,
     zone: RECT,
     options: u32,
@@ -274,12 +287,19 @@ impl Fenetre {
         self.bits = bits.cast();
         self.ancienne = SelectObject(self.dc, self.image.into());
         self.chat.change = true;
+        self.rendu = None;
     }
 
     unsafe fn lire_moniteur(&mut self) {
         let choix = ((self.options >> 16) & 0xff) as usize; // le thème occupe l'octet suivant
-        self.moniteur = match rang_branche(choix, MATERIEL.load(SeqCst)).and_then(|i| ecrans().get(i).copied()) {
-            Some(h) => HMONITOR(h as *mut core::ffi::c_void),
+        let demande = (choix, MATERIEL.load(SeqCst));
+        let liste = if choix == 0 { Vec::new() } else { crate::list_monitors() };
+        // Introuvable (Windows tarde parfois à le nommer) : redemandé à chaque passage.
+        if self.branches.2.is_none() || self.branches.0 != demande || self.branches.1 != liste {
+            self.branches = (demande, liste, rang_branche(demande.0, demande.1));
+        }
+        self.moniteur = match self.branches.2.and_then(|i| self.branches.1.get(i)) {
+            Some(m) => m.0,
             None => MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
         };
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -317,31 +337,52 @@ impl Fenetre {
         (self.chat.x.round() as i32 - self.atlas.demi, self.chat.y.round() as i32 + self.atlas.haut)
     }
 
+    /// La même image ailleurs : Windows la garde, rien n'est recopié.
+    unsafe fn deplacer(&mut self) {
+        if self.coin() != self.place {
+            self.place = self.coin();
+            let _ = SetWindowPos(self.hwnd, None, self.place.0, self.place.1, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+        }
+    }
+
     unsafe fn presenter(&mut self) {
         if self.bits.is_null() {
             return;
         }
-        let dst = std::slice::from_raw_parts_mut(self.bits, (self.l * self.h) as usize);
         let f = self.chat.fondu;
         let poids = if f > 0.0 { (f * f * (3.0 - 2.0 * f) * 256.0) as u32 } else { 0 };
         let pose = (self.chat.ligne.max(0) as usize * 8 + self.chat.col.max(0) as usize, self.chat.sens);
         let avant = (self.chat.avant.0.max(0) as usize * 8 + self.chat.avant.1.max(0) as usize, self.chat.avant.2);
+        let (vol, sommeil) = (self.chat.etat == Etat::Vol, self.chat.etat == Etat::Sommeil);
+        let pousse = vol && !self.chat.en_elan();
+        let effets = ((vol || sommeil) && self.options & 8 != 0 && capacite())
+            .then(|| (vol, pousse, sommeil, if pousse || sommeil { self.chat.horloge } else { 0.0 }));
+        let rendu = (pose, if poids > 0 { avant } else { pose }, poids, effets);
+        if self.rendu == Some(rendu) {
+            return self.deplacer();
+        }
+        let dst = std::slice::from_raw_parts_mut(self.bits, (self.l * self.h) as usize);
         self.atlas.composer(dst, pose, avant, poids);
-        if self.options & 8 != 0 && capacite() {
-            let m = tenue::Moment {
-                sens: pose.1,
-                vol: self.chat.etat == Etat::Vol,
-                pousse: !self.chat.en_elan(),
-                sommeil: self.chat.etat == Etat::Sommeil,
-                t: self.chat.horloge,
-            };
+        if let Some((vol, pousse, sommeil, t)) = effets {
+            let m = tenue::Moment { sens: pose.1, vol, pousse, sommeil, t };
             tenue::dessiner(dst, self.l, self.atlas.demi, -self.atlas.haut, self.atlas.echelle, &m);
         }
         self.place = self.coin();
         let pos = POINT { x: self.place.0, y: self.place.1 };
         let taille = SIZE { cx: self.l, cy: self.h };
         let melange = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-        let _ = UpdateLayeredWindow(self.hwnd, None, Some(&pos), Some(&taille), Some(self.dc), Some(&POINT::default()), COLORREF(0), Some(&melange), ULW_ALPHA);
+        let fait = UpdateLayeredWindow(self.hwnd, None, Some(&pos), Some(&taille), Some(self.dc), Some(&POINT::default()), COLORREF(0), Some(&melange), ULW_ALPHA);
+        self.rendu = fait.is_ok().then_some(rendu);
+    }
+
+    /// Un pas du chat, puis l'image ou la place qui a changé.
+    unsafe fn avancer(&mut self, e: &Entrees, dt: f32) {
+        self.chat.avancer(e, dt);
+        if self.chat.change || self.rendu.is_none() || self.traine {
+            self.presenter();
+        } else {
+            self.deplacer();
+        }
     }
 
     /// Un plein écran sur l'écran du chat, au premier plan ou non (le clavier peut être sur un autre écran).
@@ -375,7 +416,10 @@ impl Fenetre {
         unsafe {
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
             let t = WS_EX_TRANSPARENT.0 as isize;
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, if self.options & 4 != 0 { ex | t } else { ex & !t });
+            let voulu = if self.options & 4 != 0 { ex | t } else { ex & !t };
+            if voulu != ex {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, voulu);
+            }
         }
     }
 }
@@ -531,7 +575,7 @@ unsafe fn boucle() {
     let chat = Chat::nouveau(&a, GetTickCount64() as u32);
     let mut f = Box::new(Fenetre {
         hwnd, dc: CreateCompatibleDC(None), image: HBITMAP::default(), ancienne: HGDIOBJ::default(), bits: std::ptr::null_mut(),
-        l: 0, h: 0, atlas: a, chat, place: (0, 0), moniteur: HMONITOR::default(), cadre: RECT::default(), zone: RECT::default(),
+        l: 0, h: 0, atlas: a, chat, place: (0, 0), rendu: None, moniteur: HMONITOR::default(), branches: ((0, 0), Vec::new(), None), cadre: RECT::default(), zone: RECT::default(),
         options: u32::MAX, appui: None, traine: false, clics: Clics::nouveau(),
     });
     f.options = options;
@@ -603,6 +647,7 @@ unsafe fn boucle() {
                         if plein {
                             let _ = ShowWindow(f.hwnd, SW_HIDE);
                         } else {
+                            f.rendu = None;
                             f.presenter();
                             let _ = ShowWindow(f.hwnd, SW_SHOWNOACTIVATE);
                         }
@@ -625,19 +670,18 @@ unsafe fn boucle() {
                     CMD_SPECIAL => f.chat.ordonner(Ordre::Special, &e),
                     _ => {}
                 }
-                f.chat.avancer(&e, dt);
-                if f.chat.change || change || f.traine {
-                    f.presenter();
-                } else if f.coin() != f.place {
-                    f.place = f.coin();
-                    let _ = SetWindowPos(f.hwnd, None, f.place.0, f.place.1, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+                if change {
+                    f.rendu = None;
                 }
+                f.avancer(&e, dt);
                 // Animations figées : le chat ne bouge plus qu'une fois par seconde.
                 if crate::economie::en_calme() && !f.traine { return 1000 }
                 if f.chat.etat == Etat::Porte { 33 } else { f.chat.attente_ms }
             });
             armer(suivant.unwrap_or(50));
         }
+        let etat = || avec(|f| f.chat.etat);
+        let avant = etat();
         let mut msg = MSG::default();
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             if msg.message == WM_QUIT {
@@ -645,6 +689,10 @@ unsafe fn boucle() {
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        // Un clic le réveille : sans attendre la fin de la pose du dormeur.
+        if etat() != avant {
+            armer(1);
         }
     }
     if let Some(f) = MOI.with(|m| m.borrow_mut().take()) {
@@ -659,6 +707,7 @@ unsafe fn boucle() {
 #[cfg(test)]
 mod tests {
     use super::{source, Source::*};
+    use super::*;
 
     #[test]
     fn son_animal_avant_le_chat_livre() {
@@ -677,5 +726,85 @@ mod tests {
         assert_eq!(source(false, false, true, false), Base);
         assert_eq!(source(false, true, false, true), Livre);
         assert_eq!(source(false, false, false, true), Livre);
+    }
+
+    /// Une heure de la vie du chat, sans attendre, dans une vraie petite fenêtre : durée d'un passage par action.
+    /// `cargo test --release cout_du_compagnon -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn cout_du_compagnon() {
+        unsafe {
+            // Avec le jetpack, l'action la plus lourde.
+            crate::commun::choisir_theme(crate::themes::rang("steampunk").unwrap());
+            COSTUME.store(true, SeqCst);
+            let blob = std::fs::read(crate::commun::racine().join("images/chat/steampunk.atlas")).unwrap();
+            let style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+            let hwnd = CreateWindowExW(style, windows::core::w!("STATIC"), None, WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap();
+            for ancien in [true, false] {
+                tenue::tests::ANCIEN.set(ancien);
+                let atlas = Atlas::charger(&blob, 0.62).unwrap();
+                let chat = Chat::nouveau(&atlas, 1_234_567);
+                let mut f = Fenetre {
+                    hwnd, dc: CreateCompatibleDC(None), image: HBITMAP::default(), ancienne: HGDIOBJ::default(), bits: std::ptr::null_mut(),
+                    l: 0, h: 0, atlas, chat, place: (0, 0), rendu: None, moniteur: HMONITOR::default(), branches: ((0, 0), Vec::new(), None), cadre: RECT::default(), zone: RECT::default(),
+                    options: 8, appui: None, traine: false, clics: Clics::nouveau(),
+                };
+                f.nouvelle_image();
+                f.lire_moniteur();
+                f.chat.tenue = true;
+                let e = f.entrees();
+                f.chat.poser_a((f.zone.left + f.zone.right) as f32 / 2.0, e.sol);
+                f.presenter();
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                println!("{} : image de {} x {}", if ancien { "Avant (effets tracés à l'ancienne)" } else { "Après" }, f.l, f.h);
+                // Par action : passages, images données à Windows, secondes vécues, temps passé.
+                let mut actions: Vec<(Etat, u32, u32, f32, f64)> = Vec::new();
+                let mut vecu = 0.0;
+                while vecu < 3600.0 {
+                    let (etat, dt) = (f.chat.etat, (f.chat.attente_ms as f32 + 0.5) / 1000.0);
+                    let debut = Instant::now();
+                    // Ni l'absence ni le curseur de ce PC ne doivent changer l'histoire ; les lire compte quand même.
+                    let e = Entrees { inactif: 10.0, curseur: (0.0, 0.0), curseur_ici: false, dessus: false, bouton: false, ..f.entrees() };
+                    if ancien && f.chat.etat == Etat::Vol {
+                        f.rendu = None;
+                    }
+                    let avant = f.rendu;
+                    f.avancer(&e, dt);
+                    let duree = debut.elapsed().as_secs_f64();
+                    vecu += dt;
+                    if !actions.iter().any(|a| a.0 == etat) {
+                        actions.push((etat, 0, 0, 0.0, 0.0));
+                    }
+                    let a = actions.iter_mut().find(|a| a.0 == etat).unwrap();
+                    (a.1, a.2, a.3, a.4) = (a.1 + 1, a.2 + u32::from(f.rendu != avant || avant.is_none()), a.3 + dt, a.4 + duree);
+                }
+                for (etat, n, images, s, t) in actions {
+                    println!("  {etat:?} : {:.3} ms par passage, {:.0} passages et {:.0} images par seconde, {:.2} % d'un coeur", t * 1000.0 / f64::from(n), n as f32 / s, images as f32 / s, t * 100.0 / f64::from(s));
+                }
+                let mut mesurer = |nom: &str, geste: &mut dyn FnMut(&mut Fenetre, i32)| {
+                    let debut = Instant::now();
+                    (0..500).for_each(|i| geste(&mut f, i));
+                    println!("  {nom} : {:.3} ms", debut.elapsed().as_secs_f64() * 2.0);
+                };
+                mesurer("lire curseur et clavier", &mut |f, _| drop(f.entrees()));
+                mesurer("déplacer seulement", &mut |f, i| {
+                    f.chat.x = 500.0 + (i % 200) as f32;
+                    f.deplacer();
+                });
+                mesurer("même image redonnée", &mut |f, _| {
+                    f.rendu = None;
+                    f.presenter();
+                });
+                mesurer("écran et plein écran (deux fois par seconde)", &mut |f, _| {
+                    f.lire_moniteur();
+                    f.plein_ecran();
+                });
+                SelectObject(f.dc, f.ancienne);
+                let _ = DeleteObject(f.image.into());
+                let _ = DeleteDC(f.dc);
+            }
+            tenue::tests::ANCIEN.set(false);
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

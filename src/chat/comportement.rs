@@ -821,8 +821,6 @@ impl Chat {
             Etat::Vol => 16,
             Etat::Saut => if self.phase == Phase::Vol { 16 } else { 33 },
             Etat::Porte => 100,
-            // Les engrenages du dormeur demandent quelques images par seconde.
-            Etat::Sommeil if self.tenue => 100,
             Etat::Sommeil => 500,
             _ => 150,
         };
